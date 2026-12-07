@@ -53,6 +53,7 @@ from common_utils import clean_str
 PROGRESS_EVERY = 100         # 每檢查幾個印一次進度
 CHECKPOINT_EVERY = 100       # 每完成幾個存一次進度檔（每次都是整檔重寫；漏存的最壞後果只是多檢查幾個）
 CHECKPOINT_VERSION = 2
+BAD_LIST_MAX = 50            # 總結裡最多列出幾個有問題的檔名（其餘寫「另有 N 個」，完整名單看失敗區與 log）
 SEVEN_ZIP_TIMEOUT = 3600     # 單一壓縮包的 7-Zip 檢查上限（秒）
 TEMP_SUFFIX = '_temp_processing.zip'   # resize 重新打包時的暫存檔，不是收藏
 WHOLE_ARCHIVE = '(整個壓縮檔)'          # 沒有逐成員明細時，log 裡代表整包的名稱
@@ -513,6 +514,13 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
     out("\n" + "-" * 65)
     out(f"📊 檢查了 {len(results)} 個：完整 {counts['ok']}｜有問題 {counts['bad']}"
         f"｜讀取錯誤 {counts['unreadable']}｜無法判斷 {counts['unsure']}｜跳過 {counts['skipped']}")
+    if bad:
+        # 沿用進度檔的結果時，壞檔不是這輪才檢查出來的，檢查途中不會印它們，所以總結要完整列一次
+        out(f"❌ 有問題的壓縮包（{len(bad)} 個，路徑相對於來源資料夾）：")
+        for r in bad[:BAD_LIST_MAX]:
+            out(f"   · {clean_str(_rel_key(src, r['path']))}  →  {clean_str(r['reason'])}")
+        if len(bad) > BAD_LIST_MAX:
+            out(f"   … 另有 {len(bad) - BAD_LIST_MAX} 個")
     for key, label in (('unreadable', '讀取發生 I/O 錯誤（可能是暫時的，沒有搬動，稍後可再檢查一次）'),
                        ('unsure', '無法判斷是否損毀（沒有搬動）')):
         rows = [r for r in results if r['status'] == key]
