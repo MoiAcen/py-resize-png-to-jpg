@@ -445,6 +445,9 @@ def run_archive_check_menu(src_path):
     print("-" * 75)
     print(f"🔎 檢查壓縮包完整性：[{clean_str(str(src_path))}] 底下共 {total} 個壓縮包")
     print(f"   有問題的會搬到失敗區 [{FAILED_DIR}]，旁邊附同名 .txt 說明原因")
+    saved = archive_check.load_checkpoint()
+    if saved and saved.get('entries'):
+        print(f"   📌 有上次的檢查進度（已記錄 {len(saved['entries'])} 個結果）：開始檢查時會問你要不要從那裡繼續")
     print("-" * 75)
     print(" [Enter] 完整檢查（讀完每個檔案校驗 CRC，最準；收藏庫大會花很久）")
     print(" [K] 快速檢查（只看壓縮包結構，抓得到截斷與檔頭損毀，抓不到內容壞掉）")
@@ -467,8 +470,11 @@ def run_archive_check_menu(src_path):
         answer = input(f"❓ 要把這 {n} 個有問題的壓縮包搬到失敗區嗎？(Y/n): ").strip().lower()
         return answer != 'n'
 
+    def resume(info):
+        return archive_check.ask_resume(info, input)
+
     return archive_check.check_library(src_path, deep=(choice != 'K'), confirm=confirm,
-                                       dry_run=(choice == 'P'))
+                                       dry_run=(choice == 'P'), resume=resume)
 
 
 def show_full_ranking(targets):

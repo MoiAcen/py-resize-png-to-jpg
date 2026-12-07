@@ -432,7 +432,186 @@ def main():
         c.check(seen == [old_workers, 3, 2, 1],
                 f'沒指定時用 config 的值、指定了以指定為準、設成 0 也至少 1 個: {seen}')
 
+        # ---------- 進度檔 checkpoint ----------
+        c.section('進度檔：中斷後從上次繼續、已檢查且沒變動的不重讀')
+        ac.clear_checkpoint()
+        lib_c = sb.root / 'lib_ckpt'
+        lib_c.mkdir()
+        for i in range(6):
+            make_png_zip(lib_c / f'good{i}.zip', seed=i)
+        (lib_c / 'bad.zip').write_bytes(b'junk' * 30)
+        set_failed(sb.root / 'f_ckpt')
+        inspected = []
+        real_inspect = ac.inspect_archive
+
+        def spy_inspect(path, deep=True, seven_zip=ac._AUTO):
+            inspected.append(Path(path).name)
+            return real_inspect(path, deep, seven_zip)
+        ac.inspect_archive = spy_inspect
+
+        # 模擬 Ctrl+C：在主執行緒收到第 4 筆結果時丟 KeyboardInterrupt（與真實情況一樣是主執行緒收到）
+        real_add = ac._Checkpointer.add
+        count = {'n': 0}
+
+        def interrupting_add(self, r):
+            count['n'] += 1
+            if count['n'] == 4:
+                raise KeyboardInterrupt
+            return real_add(self, r)
+        ac._Checkpointer.add = interrupting_add
+        asked_confirm = []
+        try:
+            out, res = capture(ac.check_library, lib_c, True, lambda n: asked_confirm.append(n) or True,
+                               False, None, 1)
+        finally:
+            ac._Checkpointer.add = real_add
+        c.check(res['interrupted'] is True and '進度已存' in out, '被 Ctrl+C 中斷：標記為中斷，並告訴使用者進度存在哪')
+        c.check(asked_confirm == [] and (lib_c / 'bad.zip').exists(), '中斷後不會詢問搬移、也不搬任何東西')
+        saved = ac.load_checkpoint()
+        c.check(saved is not None and len(saved['entries']) == 3 and saved['complete'] is False,
+                f"進度檔存在，記了中斷前已確定的 3 筆: {len(saved['entries']) if saved else None}")
+        c.check(not Path(str(config.ARCHIVE_CHECK_CHECKPOINT_FILE) + '.tmp').exists(), '原子寫入：沒有留下 .tmp')
+
+        c.section('接續：只檢查沒做過的，結果合併，做完清掉進度檔')
+        inspected.clear()
+        seen_info = []
+        out, res = capture(ac.check_library, lib_c, True, None, False, None, 1,
+                           resume=lambda info: seen_info.append(info) or True)
+        c.check(len(seen_info) == 1 and seen_info[0]['reused'] == 3 and seen_info[0]['todo'] == 4,
+                f'詢問時帶出「可沿用 3 個、還要檢查 4 個」: {seen_info[0] if seen_info else None}')
+        c.check(len(inspected) == 4 and len(set(inspected)) == 4, f'只讀了沒做過的 4 個，沒有重讀: {len(inspected)}')
+        c.check(res['total'] == 7 and res['counts']['ok'] == 6 and res['counts']['bad'] == 1,
+                f"合併後 7 個的結果完整: {res['counts']}")
+        c.check((sb.root / 'f_ckpt' / 'bad.zip').exists() and (sb.root / 'f_ckpt' / 'bad.zip.txt').exists()
+                and not (lib_c / 'bad.zip').exists(), '壞的照常搬走並留 log')
+        c.check(not config.ARCHIVE_CHECK_CHECKPOINT_FILE.exists(), '整輪做完、壞的也搬走了：進度檔自動刪除')
+        c.check('從上次的進度繼續' in out, '輸出有說明是接續')
+
+        c.section('不接續 / 檔案變動 / 不同來源或模式')
+        (sb.root / 'f_ckpt' / 'bad.zip').rename(lib_c / 'bad.zip')       # 把壞的放回去重測
+        (sb.root / 'f_ckpt' / 'bad.zip.txt').unlink()
+        ac.clear_checkpoint()
+        count['n'] = 0
+        ac._Checkpointer.add = interrupting_add
+        try:
+            capture(ac.check_library, lib_c, True, None, False, None, 1)
+        finally:
+            ac._Checkpointer.add = real_add
+        inspected.clear()
+        out, res = capture(ac.check_library, lib_c, True, None, True, None, 1, resume=lambda info: False)
+        c.check(len(inspected) == 7 and '丟掉上次的進度' in out, '回答不接續：丟掉進度、7 個全部重新檢查')
+
+        ac.clear_checkpoint()
+        count['n'] = 0
+        ac._Checkpointer.add = interrupting_add
+        try:
+            capture(ac.check_library, lib_c, True, None, False, None, 1)
+        finally:
+            ac._Checkpointer.add = real_add
+        kept = ac.load_checkpoint()['entries']
+        victim = next(lib_c / k for k in kept if k.startswith('good'))
+        victim.write_bytes(victim.read_bytes() + b'changed')          # 改了大小與內容
+        inspected.clear()
+        capture(ac.check_library, lib_c, True, None, True, None, 1, resume=lambda info: True)
+        c.check(victim.name in inspected, '上次記過、但之後檔案變動了的包，會被重新檢查（不信任舊結果）')
+        c.check(len(inspected) == 5, f'沒變動的 2 個沿用、其餘 5 個檢查: {len(inspected)}')
+
+        ac.clear_checkpoint()
+        count['n'] = 0
+        ac._Checkpointer.add = interrupting_add
+        try:
+            capture(ac.check_library, lib_c, True, None, False, None, 1)
+        finally:
+            ac._Checkpointer.add = real_add
+        asked = []
+        inspected.clear()
+        out, res = capture(ac.check_library, lib_c, False, None, True, None, 1, resume=lambda i: asked.append(i) or True)
+        c.check(asked == [] and len(inspected) == 7 and '不同的來源資料夾或檢查模式' in out,
+                '完整模式的進度不能拿來接續快速模式：不詢問、全部重新檢查')
+        other = sb.root / 'lib_other'
+        other.mkdir()
+        make_png_zip(other / 'o.zip', seed=1)
+        asked.clear()
+        capture(ac.check_library, other, True, None, True, None, 1, resume=lambda i: asked.append(i) or True)
+        c.check(asked == [], '別的來源資料夾的進度不會被拿來接續')
+
+        c.section('預覽結果可以沿用；乾淨的檢查不留進度檔')
+        ac.clear_checkpoint()
+        inspected.clear()
+        capture(ac.check_library, lib_c, True, None, True, None, 1)
+        c.check(len(inspected) == 7 and ac.load_checkpoint() is not None and ac.load_checkpoint()['complete'] is True,
+                '預覽跑完整輪：進度檔留著、標記為完成')
+        inspected.clear()
+        out, res = capture(ac.check_library, lib_c, True, None, False, None, 1, resume=lambda i: True)
+        c.check(inspected == [] and res['counts']['bad'] == 1 and len(res['moved']) == 1,
+                '接著正式搬：不必重讀任何一個，直接沿用預覽的結果就搬了')
+        c.check(not config.ARCHIVE_CHECK_CHECKPOINT_FILE.exists(), '搬完清掉進度檔')
+        clean = sb.root / 'lib_clean'
+        clean.mkdir()
+        make_png_zip(clean / 'a.zip', seed=1)
+        capture(ac.check_library, clean, True, None, False, None, 1)
+        c.check(not config.ARCHIVE_CHECK_CHECKPOINT_FILE.exists(), '全部都好的檢查跑完：不留進度檔')
+
+        c.section('不確定的結果不記；進度檔壞掉不影響檢查')
+        ac.clear_checkpoint()
+        flaky = sb.root / 'lib_flaky'
+        flaky.mkdir()
+        make_png_zip(flaky / 'fine.zip', seed=1)
+        make_png_zip(flaky / 'unreadable.zip', seed=2)
+
+        def flaky_inspect(path, deep=True, seven_zip=ac._AUTO):
+            if 'unreadable' in str(path):
+                return ac._result('unreadable', reason='I/O')
+            return real_inspect(path, deep, seven_zip)
+        ac.inspect_archive = flaky_inspect
+        try:
+            capture(ac.check_library, flaky, True, None, False, None, 1)
+        finally:
+            ac.inspect_archive = spy_inspect
+        kept = ac.load_checkpoint()
+        c.check(kept is not None and list(kept['entries']) == ['fine.zip'],
+                f"讀取錯誤的包不寫進進度檔（下次要重試）: {list(kept['entries']) if kept else None}")
+        for junk in ('not json at all {{{', '{"version": 99, "entries": {}}', '[1,2,3]', ''):
+            config.ARCHIVE_CHECK_CHECKPOINT_FILE.write_text(junk, encoding='utf-8')
+            c.check(ac.load_checkpoint() is None, f'壞掉／版本不對的進度檔被忽略: {junk[:20]!r}')
+        out, res = capture(ac.check_library, flaky, True, None, True, None, 1)
+        c.check(res is not None and res['total'] == 2, '進度檔壞掉時照常整個重新檢查')
+        c.check(ac.save_checkpoint({'x': 1}, sb.root) is False, '寫不進去（路徑是資料夾）只回傳 False，不丟例外')
+        ac.clear_checkpoint()
+        ac.inspect_archive = real_inspect
+
+        c.section('存檔頻率：每隔 CHECKPOINT_SECONDS 秒，不是每個都存')
+        writes = []
+        real_save = ac.save_checkpoint
+        ac.save_checkpoint = lambda data, path=None: writes.append(len(data['entries'])) or real_save(data, path)
+        old_secs = ac.CHECKPOINT_SECONDS
+        try:
+            ac.CHECKPOINT_SECONDS = 9999
+            capture(ac.check_library, lib_c, True, None, True, None, 1)
+            lazy = len(writes)
+            writes.clear()
+            ac.CHECKPOINT_SECONDS = 0
+            capture(ac.check_library, lib_c, True, None, True, None, 1, resume=lambda i: False)
+            eager = len(writes)
+        finally:
+            ac.CHECKPOINT_SECONDS = old_secs
+            ac.save_checkpoint = real_save
+        c.check(lazy == 2, f'間隔很長時只在「結束前」與「整輪完成」各存一次（實際 {lazy} 次）')
+        c.check(eager > lazy, f'間隔 0 秒時每個結果都存（{eager} 次）')
+        c.check(old_secs == 30, 'CHECKPOINT_SECONDS 預設是 30 秒')
+        ac.clear_checkpoint()
+
+        c.section('詢問文字')
+        feed_input(ac, [''])
+        out, yes = capture(ac.ask_resume, {'reused': 12, 'bad': 2, 'todo': 30, 'updated': 1700000000}, ac.input)
+        c.check(yes is True and '12' in out and '30' in out and '2 個有問題' in out, 'Enter = 繼續，並列出可沿用／要檢查的數量')
+        feed_input(ac, ['n'])
+        out, yes = capture(ac.ask_resume, {'reused': 1, 'bad': 0, 'todo': 1, 'updated': None}, ac.input)
+        c.check(yes is False, '回答 n = 不接續')
+
         # ---------- 5. 命令列 ----------
+        ac.clear_checkpoint()
+        ac.inspect_archive = real_inspect
         c.section('命令列 archive_check.py')
         lib6 = sb.root / 'lib6'
         lib6.mkdir()
@@ -441,7 +620,7 @@ def main():
         set_failed(sb.root / 'f6')
         out, rc = capture(ac.main, ['--src', str(lib6), '--dry-run'])
         c.check(rc == 0 and (lib6 / 'bad.zip').exists(), '--dry-run 不搬')
-        feed_input(ac, ['n'])
+        feed_input(ac, ['', 'n'])               # 上一步預覽留下了進度：先 Enter 接續，再回答不搬
         out, rc = capture(ac.main, ['--src', str(lib6)])
         c.check(rc == 0 and (lib6 / 'bad.zip').exists(), '預設會詢問，回答 n 不搬')
         out, rc = capture(ac.main, ['--src', str(lib6), '--yes', '--workers', '2'])
@@ -458,6 +637,34 @@ def main():
         c.check((lib6 / 'crc2.zip').exists() and not (lib6 / 'crc.zip').exists(),
                 '--quick：結構壞的搬走、只有內容壞的留下（快速模式的限制）')
 
+        lib8 = sb.root / 'lib8'
+        lib8.mkdir()
+        (lib8 / 'bad.zip').write_bytes(b'junk' * 30)
+        make_png_zip(lib8 / 'good.zip', seed=3)
+        set_failed(sb.root / 'f8')
+        ac.clear_checkpoint()
+        capture(ac.main, ['--src', str(lib8), '--dry-run'])
+        c.check(ac.load_checkpoint() is not None, '預覽後留下進度檔')
+        feed_input(ac, [])                                      # 任何詢問都會因為沒有答案而爆掉
+        spied = []
+        ac.inspect_archive = lambda path, deep=True, seven_zip=ac._AUTO: spied.append(1) or real_inspect(path, deep, seven_zip)
+        try:
+            out, rc = capture(ac.main, ['--src', str(lib8), '--resume', '--yes'])
+        finally:
+            ac.inspect_archive = real_inspect
+        c.check(rc == 0 and spied == [] and (sb.root / 'f8' / 'bad.zip').exists(),
+                '--resume：不詢問、直接接續（一個都沒重讀）並搬走壞的')
+        (lib8 / 'bad.zip').write_bytes(b'junk' * 30)
+        capture(ac.main, ['--src', str(lib8), '--dry-run'])
+        spied.clear()
+        ac.inspect_archive = lambda path, deep=True, seven_zip=ac._AUTO: spied.append(1) or real_inspect(path, deep, seven_zip)
+        try:
+            out, rc = capture(ac.main, ['--src', str(lib8), '--fresh', '--dry-run'])
+        finally:
+            ac.inspect_archive = real_inspect
+        c.check(rc == 0 and len(spied) == 2, '--fresh：忽略進度檔、全部重新檢查')
+        ac.clear_checkpoint()
+
         # ---------- 6. 選單 ----------
         c.section('搬移工具選單 [V]')
         out, _ = capture(mv.print_menu, [])
@@ -467,6 +674,17 @@ def main():
         (lib7 / 'bad.zip').write_bytes(b'junk' * 30)
         make_png_zip(lib7 / 'good.zip', seed=3)
         set_failed(sb.root / 'f7')
+
+        ac.clear_checkpoint()
+        feed_input(mv, ['Q'])
+        out, _ = capture(mv.run_archive_check_menu, lib7)
+        c.check('上次的檢查進度' not in out, '沒有進度檔時，選單不提')
+        ac.save_checkpoint({'version': ac.CHECKPOINT_VERSION, 'src': str(lib7), 'deep': True, 'started': 1,
+                            'updated': 1, 'complete': False, 'total': 3, 'entries': {'a.zip': {}, 'b.zip': {}}})
+        feed_input(mv, ['Q'])
+        out, _ = capture(mv.run_archive_check_menu, lib7)
+        c.check('上次的檢查進度' in out and '2 個結果' in out, '有進度檔時，選單先提示並說明已記錄幾個結果')
+        ac.clear_checkpoint()
 
         feed_input(mv, ['Q'])
         out, res = capture(mv.run_archive_check_menu, lib7)
@@ -478,11 +696,11 @@ def main():
         out, res = capture(mv.run_archive_check_menu, lib7)
         c.check(res['counts']['bad'] == 1 and (lib7 / 'bad.zip').exists() and '預覽' in out,
                 '[P] 只預覽：找得到壞包、但不搬')
-        feed_input(mv, ['', 'n'])
+        feed_input(mv, ['', '', 'n'])           # 模式 Enter → 發現預覽留下的進度 Enter 接續 → 不搬
         out, res = capture(mv.run_archive_check_menu, lib7)
         c.check(res['counts']['bad'] == 1 and (lib7 / 'bad.zip').exists() and '已取消' in out,
                 'Enter 完整檢查 → 詢問時回答 n：不搬')
-        feed_input(mv, ['K', ''])
+        feed_input(mv, ['K', ''])               # 快速模式與上次的完整模式不同：不能接續、不會問
         out, res = capture(mv.run_archive_check_menu, lib7)
         c.check(len(res['moved']) == 1 and not (lib7 / 'bad.zip').exists()
                 and (sb.root / 'f7' / 'bad.zip').exists() and (lib7 / 'good.zip').exists(),

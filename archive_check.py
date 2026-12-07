@@ -22,20 +22,37 @@
 兩種模式：
     完整（預設）  讀完每個成員校驗 CRC，能抓到「檔頭正常、內容壞掉」；大收藏庫會花很久
     快速（--quick）只檢查壓縮包結構，能抓到截斷與損毀的檔頭，抓不到內容壞掉
+
+進度檔（checkpoint，config.ARCHIVE_CHECK_CHECKPOINT_FILE）：
+    * 檢查途中每 30 秒、被 Ctrl+C 中斷、或整輪檢查完時，會把「已經確定的結果」（完整 / 有問題）
+      寫進進度檔。下次啟動偵測到它，會詢問要不要從上次繼續：
+      已檢查過、且檔案大小與修改時間都沒變的壓縮包直接沿用，不必重讀。
+    * 只認同一個來源資料夾、同一種模式（完整 / 快速）的進度；不同就忽略。
+    * 讀取錯誤、無法判斷的包不寫進進度檔（它們本來就該重試）。
+    * 整輪檢查完、而且壞的都搬走了，進度檔就刪掉。預覽或取消搬移時會留著，
+      下次可以直接沿用結果（不必重讀）再決定要不要搬。
+    * 進度檔壞了或版本不對會被忽略，不會讓檢查失敗。
 """
 import argparse
+import json
+import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from config import SOURCE_DIR, FAILED_DIR, ARCHIVE_EXTENSIONS, ARCHIVE_CHECK_WORKERS
+from config import (
+    SOURCE_DIR, FAILED_DIR, ARCHIVE_EXTENSIONS, ARCHIVE_CHECK_WORKERS, ARCHIVE_CHECK_CHECKPOINT_FILE,
+)
 import common_utils
-from common_utils import clean_str
+from common_utils import clean_str, TEXT_IO
 
 PROGRESS_EVERY = 100         # 每檢查幾個印一次進度
+CHECKPOINT_SECONDS = 30      # 進度檔最多隔這麼久存一次（每次都是整檔重寫，太勤會拖慢大收藏庫）
+CHECKPOINT_VERSION = 1
 SEVEN_ZIP_TIMEOUT = 3600     # 單一壓縮包的 7-Zip 檢查上限（秒）
 TEMP_SUFFIX = '_temp_processing.zip'   # resize 重新打包時的暫存檔，不是收藏
 WHOLE_ARCHIVE = '(整個壓縮檔)'          # 沒有逐成員明細時，log 裡代表整包的名稱
@@ -202,6 +219,99 @@ def check_archive(path, deep=True, seven_zip=_AUTO):
     return r['status'], r['reason']
 
 
+# ================= 進度檔（checkpoint）=================
+def _file_sig(path):
+    """用來判斷「檔案有沒有變動」的簽章：[大小, 修改時間(ns)]。"""
+    st = Path(path).stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _rel_key(src, f):
+    return Path(f).relative_to(src).as_posix()
+
+
+def load_checkpoint(path=None):
+    """讀進度檔；不存在、壞掉、版本不對都回傳 None（不能讓它害檢查跑不起來）。"""
+    path = Path(path or ARCHIVE_CHECK_CHECKPOINT_FILE)
+    try:
+        with open(path, 'r', **TEXT_IO) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or data.get('version') != CHECKPOINT_VERSION
+            or not isinstance(data.get('entries'), dict)):
+        return None
+    return data
+
+
+def save_checkpoint(data, path=None):
+    """原子寫入：先寫暫存檔再換名，寫到一半被中斷也不會留下半個進度檔。失敗只是沒存到，不影響檢查。"""
+    path = Path(path or ARCHIVE_CHECK_CHECKPOINT_FILE)
+    tmp = Path(str(path) + '.tmp')
+    try:
+        with open(tmp, 'w', **TEXT_IO) as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def clear_checkpoint(path=None):
+    path = Path(path or ARCHIVE_CHECK_CHECKPOINT_FILE)
+    for p in (path, Path(str(path) + '.tmp')):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def _entry_from_result(r, sig):
+    """只有確定的結果（完整 / 有問題）才記；讀取錯誤、無法判斷、跳過的都該重試。"""
+    if r['status'] not in ('ok', 'bad'):
+        return None
+    return {'sig': sig, 'status': r['status'], 'kind': r['kind'],
+            'members': [list(m) for m in r['members']], 'err': r['err'], 'reason': r['reason']}
+
+
+def _result_from_entry(entry, path):
+    return {'status': entry['status'], 'kind': entry.get('kind'),
+            'members': [tuple(m) for m in entry.get('members', [])],
+            'err': entry.get('err', ''), 'reason': entry.get('reason', ''), 'path': path}
+
+
+def split_by_checkpoint(files, src, deep, checkpoint):
+    """依進度檔把檔案分成 (可沿用的結果, 還要檢查的檔案)。來源或模式不同、檔案有變動的都要重檢。"""
+    if not checkpoint or checkpoint.get('deep') != bool(deep):
+        return [], list(files)
+    try:
+        if Path(checkpoint.get('src', '')).resolve() != Path(src).resolve():
+            return [], list(files)
+    except OSError:
+        return [], list(files)
+    reused, todo = [], []
+    entries = checkpoint['entries']
+    for f in files:
+        entry = entries.get(_rel_key(src, f))
+        try:
+            same = entry is not None and entry.get('sig') == _file_sig(f)
+        except OSError:
+            same = False
+        if same:
+            reused.append(_result_from_entry(entry, f))
+        else:
+            todo.append(f)
+    return reused, todo
+
+
+def ask_resume(info, ask=input):
+    """問使用者要不要從上次的進度繼續；預設（Enter）繼續。"""
+    when = time.strftime('%Y-%m-%d %H:%M', time.localtime(info['updated'])) if info.get('updated') else '?'
+    print(f"📌 發現上次的檢查進度（{when}）：已有 {info['reused']} 個壓縮包的結果可以沿用"
+          f"（其中 {info['bad']} 個有問題），還要檢查 {info['todo']} 個")
+    return ask("❓ 從上次的進度繼續嗎？(Y/n，n = 丟掉進度、全部重新檢查): ").strip().lower() != 'n'
+
+
 # ================= 掃描與搬移 =================
 def find_archives(src_path, failed_dir=None):
     """列出要檢查的壓縮包；失敗區（若在來源底下）與 resize 的暫存檔不算。"""
@@ -228,10 +338,12 @@ def find_archives(src_path, failed_dir=None):
     return found
 
 
-def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print):
+def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print,
+              on_result=None, state=None):
     """檢查一批壓縮包，回傳 [inspect_archive 的結果 + 'path', ...]（依輸入順序）。
 
-    Ctrl+C 會停止後續檢查，回傳已完成的部分。
+    on_result：每完成一個就呼叫 on_result(結果)（進度檔靠它累積）。
+    Ctrl+C 會停止後續檢查，回傳已完成的部分，並在 state 裡標 state['interrupted'] = True。
     """
     workers = max(1, workers or ARCHIVE_CHECK_WORKERS)
     results = {}
@@ -250,11 +362,15 @@ def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print):
             r['path'] = f
             results[f] = r
             done += 1
+            if on_result is not None:
+                on_result(r)
             if r['status'] == 'bad':
                 progress(f"   ❌ {clean_str(str(f))}\n      └─ {clean_str(r['reason'])}")
             if done % PROGRESS_EVERY == 0 and done != total:
                 progress(f"   … 已檢查 {done} / {total}")
     except KeyboardInterrupt:
+        if state is not None:
+            state['interrupted'] = True
         for fut in futures:
             fut.cancel()
         progress(f"\n⏹️ 已中斷，這輪只檢查了 {done} / {total} 個")
@@ -294,12 +410,42 @@ def summarize(results):
     return counts
 
 
+class _Checkpointer:
+    """累積確定的結果，隔 CHECKPOINT_SECONDS 秒寫一次進度檔（每次都整檔重寫，所以不能太勤）。"""
+
+    def __init__(self, src, deep, total, entries, started=None):
+        self.src = Path(src)            # 算相對路徑一律用呼叫端給的這個，與 find_archives 走出來的路徑同一基準
+        self.data = {'version': CHECKPOINT_VERSION, 'src': str(self.src.resolve()), 'deep': bool(deep),
+                     'started': started or time.time(), 'updated': time.time(), 'complete': False,
+                     'total': total, 'entries': entries}
+        self.last_save = time.time()
+
+    def add(self, r):
+        try:
+            entry = _entry_from_result(r, _file_sig(r['path']))
+        except OSError:
+            return                      # 檢查完的瞬間檔案不見了：不記
+        if entry is not None:
+            self.data['entries'][_rel_key(self.src, r['path'])] = entry
+        if time.time() - self.last_save >= CHECKPOINT_SECONDS:
+            self.save()
+
+    def save(self, complete=None):
+        if complete is not None:
+            self.data['complete'] = complete
+        self.data['updated'] = time.time()
+        save_checkpoint(self.data)
+        self.last_save = time.time()
+
+
 def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_AUTO,
-                  workers=None, out=print):
+                  workers=None, out=print, resume=True):
     """檢查整個來源收藏庫，壞的搬到失敗區。回傳 dict 摘要（方便測試與呼叫端使用）。
 
     confirm：搬移前的確認函式 confirm(bad_count) -> bool；None 表示不問直接搬。
     dry_run：只檢查、列出，不搬任何東西。
+    resume ：發現上次的進度檔時要不要接續。True / False，或函式 resume(info) -> bool
+             （info 有 reused / bad / todo / updated，供詢問用）。
     """
     src = Path(src_path)
     if not src.exists():
@@ -316,9 +462,39 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
             out(f"⚠️ 找不到 7-Zip：{non_zip} 個 rar / 7z 會被跳過（保留原地）；zip 仍會用 Python 檢查")
     if not files:
         out("💡 沒有壓縮包可檢查喵！")
-        return {'total': 0, 'counts': summarize([]), 'moved': [], 'errors': [], 'results': []}
+        return {'total': 0, 'counts': summarize([]), 'moved': [], 'errors': [], 'results': [],
+                'interrupted': False}
 
-    results = run_check(files, deep, workers, seven_zip, out)
+    # ---- 進度檔：有就詢問是否接續 ----
+    checkpoint = load_checkpoint()
+    reused, todo = split_by_checkpoint(files, src, deep, checkpoint)
+    started = None
+    entries = {}
+    if reused:
+        info = {'reused': len(reused), 'bad': sum(1 for r in reused if r['status'] == 'bad'),
+                'todo': len(todo), 'updated': checkpoint.get('updated')}
+        use = resume(info) if callable(resume) else bool(resume)
+        if use:
+            started = checkpoint.get('started')
+            entries = {k: v for k, v in checkpoint['entries'].items()}
+            out(f"⏩ 從上次的進度繼續：沿用 {len(reused)} 個結果，這輪檢查 {len(todo)} 個")
+        else:
+            reused, todo = [], list(files)
+            clear_checkpoint()
+            out("🗑️ 已丟掉上次的進度，全部重新檢查")
+    elif checkpoint is not None and checkpoint.get('entries'):
+        out("ℹ️ 偵測到進度檔，但它屬於不同的來源資料夾或檢查模式（或檔案都已變動），不能接續；本輪會覆蓋它")
+
+    saver = _Checkpointer(src, deep, len(files), entries, started)
+    state = {}
+    new_results = []
+    try:
+        new_results = run_check(todo, deep, workers, seven_zip, out, on_result=saver.add, state=state)
+    finally:
+        saver.save(complete=False)
+
+    by_path = {r['path']: r for r in reused + new_results}
+    results = [by_path[f] for f in files if f in by_path]
     counts = summarize(results)
     bad = [r for r in results if r['status'] == 'bad']
 
@@ -338,15 +514,26 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
         out(f"⏭️ {counts['skipped']} 個 rar / 7z 因為沒有 7-Zip 而沒有檢查（保留原地）")
 
     summary = {'total': len(results), 'counts': counts, 'moved': [], 'errors': [],
-               'results': results}
+               'results': results, 'interrupted': bool(state.get('interrupted'))}
+
+    if summary['interrupted']:
+        out(f"💾 進度已存到 [{ARCHIVE_CHECK_CHECKPOINT_FILE}]（已有 {len(saver.data['entries'])} 個確定的結果）。"
+            "下次再開始檢查時，會問你要不要從這裡繼續喵！")
+        return summary
+    saver.save(complete=True)
+
     if not bad:
         out("✅ 沒有發現有問題的壓縮包喵！")
+        if not (counts['unreadable'] or counts['unsure']):
+            clear_checkpoint()
         return summary
     if dry_run:
         out(f"👀 預覽模式：發現 {len(bad)} 個有問題的壓縮包，沒有搬動任何檔案")
+        out("💾 檢查結果已存在進度檔裡；下次檢查選「繼續」就能直接沿用（不必重讀），再決定要不要搬")
         return summary
     if confirm is not None and not confirm(len(bad)):
         out("💡 已取消，沒有搬動任何檔案喵！")
+        out("💾 檢查結果已存在進度檔裡；下次檢查選「繼續」就能直接沿用（不必重讀）")
         return summary
 
     out(f"\n📦 開始把 {len(bad)} 個有問題的壓縮包搬到失敗區 [{clean_str(str(FAILED_DIR))}]：")
@@ -357,6 +544,9 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
         out(f"   ⚠️ {clean_str(str(src_f))}: {clean_str(why)}")
     if moved:
         out("💡 排行榜快取不會自動更新；下次跑分析或選 [E] 追加解析後就會反映喵！")
+    # 壞的都搬走了就沒有需要接續的東西；有搬失敗的就留著，下次還能沿用
+    if not errors and not (counts['unreadable'] or counts['unsure']):
+        clear_checkpoint()
     return summary
 
 
@@ -366,6 +556,8 @@ def main(argv=None):
     parser.add_argument('--yes', action='store_true', help='發現問題時不再詢問，直接搬')
     parser.add_argument('--dry-run', action='store_true', help='只檢查與列出，不搬任何檔案')
     parser.add_argument('--src', default=None, help=f'要檢查的資料夾（預設 {SOURCE_DIR}）')
+    parser.add_argument('--resume', action='store_true', help='發現上次的進度檔就直接接續，不詢問')
+    parser.add_argument('--fresh', action='store_true', help='忽略並刪掉上次的進度檔，全部重新檢查')
     parser.add_argument('--workers', type=int, default=None,
                         help=f'同時檢查幾個包（預設取 config.ARCHIVE_CHECK_WORKERS = {ARCHIVE_CHECK_WORKERS}）。'
                              '機械硬碟或網路碟建議 1~2，SSD 可以調高')
@@ -376,8 +568,17 @@ def main(argv=None):
             return True
         return input(f"❓ 要把這 {n} 個有問題的壓縮包搬到失敗區 [{FAILED_DIR}] 嗎？(Y/n): ").strip().lower() != 'n'
 
+    if args.fresh:
+        clear_checkpoint()
+        resume = False
+    elif args.resume or args.yes:
+        resume = True
+    else:
+        def resume(info):
+            return ask_resume(info, input)
+
     result = check_library(args.src or SOURCE_DIR, deep=not args.quick, confirm=confirm,
-                           dry_run=args.dry_run, workers=args.workers)
+                           dry_run=args.dry_run, workers=args.workers, resume=resume)
     return 1 if result is None else 0
 
 
