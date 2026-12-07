@@ -25,7 +25,8 @@
 
 進度檔（checkpoint，config.ARCHIVE_CHECK_CHECKPOINT_FILE）：
     * 檢查途中每完成 100 個、被 Ctrl+C 中斷、或整輪檢查完時，會把「已經確定的結果」（完整 / 有問題）
-      寫進進度檔（Binary 格式）。下次啟動偵測到它，會詢問要不要從上次繼續：
+      寫進進度檔（Binary 格式）。判斷「還是同一個檔案」不只看大小：相對路徑 + 大小 + 修改時間 +
+      內容指紋（檔頭與檔尾的雜湊；zip 的目錄與各內容物的 CRC 都在檔尾），見 config.ARCHIVE_CHECK_FINGERPRINT。下次啟動偵測到它，會詢問要不要從上次繼續：
       已檢查過、且檔案大小與修改時間都沒變的壓縮包直接沿用，不必重讀。
     * 只認同一個來源資料夾、同一種模式（完整 / 快速）的進度；不同就忽略。
     * 讀取錯誤、無法判斷的包不寫進進度檔（它們本來就該重試）。
@@ -34,6 +35,7 @@
     * 進度檔壞了或版本不對會被忽略，不會讓檢查失敗；最壞的情況只是多檢查一次。
 """
 import argparse
+import hashlib
 import os
 import pickle
 import re
@@ -46,13 +48,16 @@ from pathlib import Path
 
 from config import (
     SOURCE_DIR, FAILED_DIR, ARCHIVE_EXTENSIONS, ARCHIVE_CHECK_WORKERS, ARCHIVE_CHECK_CHECKPOINT_FILE,
+    ARCHIVE_CHECK_FINGERPRINT,
 )
 import common_utils
 from common_utils import clean_str
 
 PROGRESS_EVERY = 100         # 每檢查幾個印一次進度
 CHECKPOINT_EVERY = 100       # 每完成幾個存一次進度檔（每次都是整檔重寫；漏存的最壞後果只是多檢查幾個）
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3        # 3：記錄多了內容指紋，舊版進度檔不沿用
+FINGERPRINT_HEAD = 16 * 1024  # 內容指紋：檔頭這麼多位元組…
+FINGERPRINT_TAIL = 64 * 1024  # …加上檔尾這麼多（zip 的目錄與每個內容物的 CRC 都在檔尾）
 BAD_LIST_MAX = 50            # 總結裡最多列出幾個有問題的檔名（其餘寫「另有 N 個」，完整名單看失敗區與 log）
 SEVEN_ZIP_TIMEOUT = 3600     # 單一壓縮包的 7-Zip 檢查上限（秒）
 TEMP_SUFFIX = '_temp_processing.zip'   # resize 重新打包時的暫存檔，不是收藏
@@ -221,10 +226,34 @@ def check_archive(path, deep=True, seven_zip=_AUTO):
 
 
 # ================= 進度檔（checkpoint）=================
+def _fingerprint(path, size):
+    """內容指紋：大小 + 檔頭一小段 + 檔尾一小段的雜湊。小檔（不到頭尾加起來）等於整個檔案。"""
+    h = hashlib.blake2b(digest_size=8)
+    h.update(str(size).encode('ascii'))
+    with open(path, 'rb') as fh:
+        h.update(fh.read(FINGERPRINT_HEAD))
+        if size > FINGERPRINT_HEAD:
+            fh.seek(max(FINGERPRINT_HEAD, size - FINGERPRINT_TAIL))
+            h.update(fh.read(FINGERPRINT_TAIL))
+    return int.from_bytes(h.digest(), 'big')
+
+
 def _file_sig(path):
-    """用來判斷「檔案有沒有變動」的簽章：[大小, 修改時間(ns)]。"""
+    """用來判斷「還是不是同一個檔案」的簽章：(大小, 修改時間ns, 內容指紋)。
+
+    關掉 ARCHIVE_CHECK_FINGERPRINT 時指紋是 None，比對時就只看大小與時間。
+    讀不到檔案會丟 OSError，由呼叫端處理。
+    """
     st = Path(path).stat()
-    return [st.st_size, st.st_mtime_ns]
+    fp = _fingerprint(path, st.st_size) if ARCHIVE_CHECK_FINGERPRINT else None
+    return (st.st_size, st.st_mtime_ns, fp)
+
+
+def _sig_matches(entry, current):
+    """進度檔裡的記錄與現在的檔案是同一個嗎。指紋開著時三項都要一樣（記錄裡沒指紋就不算）。"""
+    if entry[0] != current[0] or entry[1] != current[1]:
+        return False
+    return current[2] is None or entry[2] == current[2]
 
 
 def _rel_key(src, f):
@@ -272,21 +301,21 @@ def clear_checkpoint(path=None):
 
 
 # 進度檔裡每個檔案的記錄刻意做得很小（收藏庫動輒數萬個，整檔重寫的成本跟大小成正比）：
-#   完整 → (大小, 修改時間ns)
-#   有問題 → (大小, 修改時間ns, kind, [(內容物, 原因), ...], err, reason)
+#   完整 → (大小, 修改時間ns, 指紋)
+#   有問題 → (大小, 修改時間ns, 指紋, kind, [(內容物, 原因), ...], err, reason)
 def _entry_from_result(r, sig):
     """只有確定的結果（完整 / 有問題）才記；讀取錯誤、無法判斷、跳過的都該重試。"""
     if r['status'] == 'ok':
-        return (sig[0], sig[1])
+        return (sig[0], sig[1], sig[2])
     if r['status'] == 'bad':
-        return (sig[0], sig[1], r['kind'], [tuple(m) for m in r['members']], r['err'], r['reason'])
+        return (sig[0], sig[1], sig[2], r['kind'], [tuple(m) for m in r['members']], r['err'], r['reason'])
     return None
 
 
 def _result_from_entry(entry, path):
-    if len(entry) == 2:
+    if len(entry) == 3:
         return {'status': 'ok', 'kind': None, 'members': [], 'err': '', 'reason': '', 'path': path}
-    _size, _mtime, kind, members, err, reason = entry
+    _size, _mtime, _fp, kind, members, err, reason = entry
     return {'status': 'bad', 'kind': kind, 'members': [tuple(m) for m in members],
             'err': err, 'reason': reason, 'path': path}
 
@@ -305,8 +334,8 @@ def split_by_checkpoint(files, src, deep, checkpoint):
     for f in files:
         entry = entries.get(_rel_key(src, f))
         try:
-            same = (isinstance(entry, tuple) and len(entry) in (2, 6)
-                    and list(entry[:2]) == _file_sig(f))
+            same = (isinstance(entry, tuple) and len(entry) in (3, 7)
+                    and _sig_matches(entry, _file_sig(f)))
         except OSError:
             same = False
         if same:
@@ -350,6 +379,18 @@ def find_archives(src_path, failed_dir=None):
     return found
 
 
+def _inspect_job(f, deep, seven_zip):
+    """在工作執行緒裡先量簽章、再檢查：簽章是「檢查之前」的檔案狀態，
+    檢查途中檔案若被改動，下次比對就會不符而重檢，方向是安全的。"""
+    try:
+        sig = _file_sig(f)
+    except OSError:
+        sig = None
+    r = inspect_archive(f, deep, seven_zip)
+    r['sig'] = sig
+    return r
+
+
 def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print,
               on_result=None, state=None):
     """檢查一批壓縮包，回傳 [inspect_archive 的結果 + 'path', ...]（依輸入順序）。
@@ -364,7 +405,7 @@ def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print,
     pool = ThreadPoolExecutor(max_workers=workers)
     futures = {}
     try:
-        futures = {pool.submit(inspect_archive, f, deep, seven_zip): f for f in files}
+        futures = {pool.submit(_inspect_job, f, deep, seven_zip): f for f in files}
         for fut in as_completed(futures):
             f = futures[fut]
             try:
@@ -433,10 +474,13 @@ class _Checkpointer:
         self.since_save = 0
 
     def add(self, r):
-        try:
-            entry = _entry_from_result(r, _file_sig(r['path']))
-        except OSError:
-            return                      # 檢查完的瞬間檔案不見了：不記
+        sig = r.get('sig')
+        if sig is None and r['status'] in ('ok', 'bad'):
+            try:
+                sig = _file_sig(r['path'])
+            except OSError:
+                return                  # 檢查完的瞬間檔案不見了：不記
+        entry = _entry_from_result(r, sig) if sig is not None else None
         if entry is not None:
             self.data['entries'][_rel_key(self.src, r['path'])] = entry
         self.since_save += 1

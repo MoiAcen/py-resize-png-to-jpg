@@ -5,6 +5,7 @@
 7-Zip 用假的 subprocess.run 取代（這樣不必真的裝 7-Zip，Windows / Linux 都能跑）。
 """
 import hashlib
+import os
 import pickle
 import subprocess
 import sys
@@ -566,6 +567,76 @@ def main():
         c.check('sub/junk001.zip  →' in out and 'junk000.zip  →' in out, '子資料夾裡的檔案顯示相對路徑（含資料夾）')
         ac.clear_checkpoint()
 
+        c.section('內容指紋：大小與修改時間都一樣、內容卻不同，也要抓得到')
+        ac.clear_checkpoint()
+        small = sb.root / 'fp_small'
+        small.write_bytes(b'hello archive')
+        c.check(ac._fingerprint(small, small.stat().st_size) == ac._fingerprint(small, small.stat().st_size),
+                '同一個檔案的指紋穩定')
+        big = sb.root / 'fp_big'
+        payload = bytearray(os.urandom(400 * 1024))
+        big.write_bytes(bytes(payload))
+        base_fp = ac._fingerprint(big, len(payload))
+        for where, label in ((5, '檔頭'), (len(payload) - 5, '檔尾')):
+            changed = bytearray(payload)
+            changed[where] ^= 0xFF
+            big.write_bytes(bytes(changed))
+            c.check(ac._fingerprint(big, len(changed)) != base_fp, f'{label}改一個位元組，指紋就不同（大小不變）')
+        mid = bytearray(payload)
+        mid[200 * 1024] ^= 0xFF
+        big.write_bytes(bytes(mid))
+        c.check(ac._fingerprint(big, len(mid)) == base_fp,
+                '【已知限制】大檔「正中間」被改、頭尾不變，指紋看不出來（完整檢查本來就是讀全檔，這裡只是接續時的快速比對）')
+
+        lib_fp = sb.root / 'lib_fp'
+        lib_fp.mkdir()
+        file_a = stored_zip(lib_fp / 'a.zip', b'A' * 500)
+        stored_zip(lib_fp / 'b.zip', b'B' * 500)
+        (lib_fp / 'bad.zip').write_bytes(b'junk' * 30)            # 有壞檔，預覽後進度檔才會留著
+        set_failed(sb.root / 'f_fp')
+
+        def make_checkpoint_then_swap_a():
+            """做出完成的進度檔，再把 a.zip 換成「大小一樣、修改時間也還原成一樣」但內容不同的檔案。"""
+            ac.clear_checkpoint()
+            ac.inspect_archive = real_inspect
+            capture(ac.check_library, lib_fp, True, None, True, None, 1)
+            st = os.stat(file_a)
+            other = stored_zip(sb.root / 'a_other.zip', b'C' * 500)
+            file_a.write_bytes(other.read_bytes())
+            os.utime(file_a, ns=(st.st_atime_ns, st.st_mtime_ns))
+            now = os.stat(file_a)
+            assert now.st_size == st.st_size and now.st_mtime_ns == st.st_mtime_ns
+
+        make_checkpoint_then_swap_a()
+        inspected.clear()
+        ac.inspect_archive = spy_inspect
+        capture(ac.check_library, lib_fp, True, None, True, None, 1, resume=lambda i: True)
+        c.check(inspected == ['a.zip'],
+                f'a.zip 大小與時間都一樣但內容換了：只重檢它，b.zip 與 bad.zip 照常沿用（實際重檢 {inspected}）')
+
+        stored_zip(file_a, b'A' * 500)
+        ac.ARCHIVE_CHECK_FINGERPRINT = False
+        try:
+            make_checkpoint_then_swap_a()
+            inspected.clear()
+            capture(ac.check_library, lib_fp, True, None, True, None, 1, resume=lambda i: True)
+            off_inspected = list(inspected)
+            sig_off = ac._file_sig(file_a)
+        finally:
+            ac.ARCHIVE_CHECK_FINGERPRINT = True
+        c.check(off_inspected == [] and sig_off[2] is None,
+                '【關掉指紋就退回只看大小與時間】內容被換掉也不會發現（所以預設是開的）')
+        inspected.clear()
+        ac.inspect_archive = spy_inspect
+        capture(ac.check_library, lib_fp, True, None, True, None, 1, resume=lambda i: True)
+        c.check(sorted(inspected) == ['a.zip', 'b.zip', 'bad.zip'],
+                '指紋關掉時存的進度檔，開啟指紋後不能沿用（沒有指紋就當成沒驗證過）')
+
+        rows = ac.run_check([lib_fp / 'b.zip'], True, workers=1, seven_zip=None, progress=lambda *_: None)
+        c.check(rows[0]['sig'] is not None and rows[0]['sig'][2] is not None, '簽章是在檢查前、工作執行緒裡量好的，附在結果上')
+        ac.inspect_archive = real_inspect
+        ac.clear_checkpoint()
+
         c.section('不確定的結果不記；進度檔壞掉不影響檢查')
         ac.clear_checkpoint()
         flaky = sb.root / 'lib_flaky'
@@ -588,6 +659,7 @@ def main():
         for label, junk in (('亂碼', b'\x00\x01 not a pickle at all {{{'), ('空檔', b''),
                             ('截斷的 pickle', pickle.dumps({'version': ac.CHECKPOINT_VERSION, 'entries': {}})[:-3]),
                             ('版本不對', pickle.dumps({'version': 99, 'entries': {}})),
+                            ('舊版（沒有內容指紋）', pickle.dumps({'version': 2, 'entries': {}})),
                             ('舊版 JSON 進度檔', b'{"version": 1, "entries": {}}'),
                             ('不是 dict', pickle.dumps([1, 2, 3])),
                             ('entries 不是 dict', pickle.dumps({'version': ac.CHECKPOINT_VERSION, 'entries': [1]}))):
@@ -598,16 +670,17 @@ def main():
         c.check(res is not None and res['total'] == 2, '進度檔壞掉時照常整個重新檢查')
         c.check(ac.load_checkpoint() is not None, '重新檢查之後進度檔又被正常寫好了')
         entries = ac.load_checkpoint()['entries']
-        c.check(isinstance(entries['fine.zip'], tuple) and len(entries['fine.zip']) == 2,
-                '「完整」的記錄只有 (大小, 修改時間) 兩個數字，檔案才小')
+        c.check(isinstance(entries['fine.zip'], tuple) and len(entries['fine.zip']) == 3
+                and all(isinstance(x, int) for x in entries['fine.zip']),
+                '「完整」的記錄只有 (大小, 修改時間, 內容指紋) 三個整數，檔案才小')
         (flaky / 'broken.zip').write_bytes(b'junk' * 30)
         ac.clear_checkpoint()
         capture(ac.check_library, flaky, True, None, True, None, 1)
         be = ac.load_checkpoint()['entries']['broken.zip']
-        c.check(len(be) == 6 and be[2] == 'unopenable' and 'BadZipFile' in be[4],
-                f'「有問題」的記錄帶 kind、逐成員明細、原因: {be[2:3]}')
+        c.check(len(be) == 7 and be[3] == 'unopenable' and 'BadZipFile' in be[5],
+                f'「有問題」的記錄帶 kind、逐成員明細、原因: {be[3:4]}')
         r_back = ac._result_from_entry(be, flaky / 'broken.zip')
-        c.check(r_back['status'] == 'bad' and r_back['kind'] == be[2] and r_back['reason'] == be[5],
+        c.check(r_back['status'] == 'bad' and r_back['kind'] == be[3] and r_back['reason'] == be[6],
                 '記錄還原回來的結果與原本一致')
         stale = ac.load_checkpoint()
         stale['entries']['fine.zip'] = {'sig': [1, 2], 'status': 'ok'}      # 舊格式（dict）
