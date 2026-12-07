@@ -544,6 +544,8 @@ def main():
                 '預覽跑完整輪：進度檔留著、標記為完成')
         inspected.clear()
         out, res = capture(ac.check_library, lib_c, True, None, False, None, 1, resume=lambda i: True)
+        c.check('有問題的壓縮包（1 個' in out and 'bad.zip  →' in out,
+                '沿用進度檔的結果時，壞檔的檔名與原因也會列在總結裡（不是只有數字）')
         c.check(inspected == [] and res['counts']['bad'] == 1 and len(res['moved']) == 1,
                 '接著正式搬：不必重讀任何一個，直接沿用預覽的結果就搬了')
         c.check(not config.ARCHIVE_CHECK_CHECKPOINT_FILE.exists(), '搬完清掉進度檔')
@@ -552,6 +554,17 @@ def main():
         make_png_zip(clean / 'a.zip', seed=1)
         capture(ac.check_library, clean, True, None, False, None, 1)
         c.check(not config.ARCHIVE_CHECK_CHECKPOINT_FILE.exists(), '全部都好的檢查跑完：不留進度檔')
+
+        c.section('總結的壞檔清單：含子資料夾路徑、有上限')
+        ac.clear_checkpoint()
+        lib_many = sb.root / 'lib_many'
+        (lib_many / 'sub').mkdir(parents=True)
+        for i in range(ac.BAD_LIST_MAX + 7):
+            (lib_many / ('sub' if i % 2 else '.') / f'junk{i:03d}.zip').write_bytes(b'junk' * 30)
+        out, res = capture(ac.check_library, lib_many, True, None, True, None, 1)
+        c.check(f'有問題的壓縮包（{ac.BAD_LIST_MAX + 7} 個' in out and '另有 7 個' in out, f'列出前 {ac.BAD_LIST_MAX} 個，其餘寫「另有 7 個」')
+        c.check('sub/junk001.zip  →' in out and 'junk000.zip  →' in out, '子資料夾裡的檔案顯示相對路徑（含資料夾）')
+        ac.clear_checkpoint()
 
         c.section('不確定的結果不記；進度檔壞掉不影響檢查')
         ac.clear_checkpoint()
