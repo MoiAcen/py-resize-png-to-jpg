@@ -24,18 +24,18 @@
     快速（--quick）只檢查壓縮包結構，能抓到截斷與損毀的檔頭，抓不到內容壞掉
 
 進度檔（checkpoint，config.ARCHIVE_CHECK_CHECKPOINT_FILE）：
-    * 檢查途中每 30 秒、被 Ctrl+C 中斷、或整輪檢查完時，會把「已經確定的結果」（完整 / 有問題）
-      寫進進度檔。下次啟動偵測到它，會詢問要不要從上次繼續：
+    * 檢查途中每完成 100 個、被 Ctrl+C 中斷、或整輪檢查完時，會把「已經確定的結果」（完整 / 有問題）
+      寫進進度檔（Binary 格式）。下次啟動偵測到它，會詢問要不要從上次繼續：
       已檢查過、且檔案大小與修改時間都沒變的壓縮包直接沿用，不必重讀。
     * 只認同一個來源資料夾、同一種模式（完整 / 快速）的進度；不同就忽略。
     * 讀取錯誤、無法判斷的包不寫進進度檔（它們本來就該重試）。
     * 整輪檢查完、而且壞的都搬走了，進度檔就刪掉。預覽或取消搬移時會留著，
       下次可以直接沿用結果（不必重讀）再決定要不要搬。
-    * 進度檔壞了或版本不對會被忽略，不會讓檢查失敗。
+    * 進度檔壞了或版本不對會被忽略，不會讓檢查失敗；最壞的情況只是多檢查一次。
 """
 import argparse
-import json
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -48,11 +48,11 @@ from config import (
     SOURCE_DIR, FAILED_DIR, ARCHIVE_EXTENSIONS, ARCHIVE_CHECK_WORKERS, ARCHIVE_CHECK_CHECKPOINT_FILE,
 )
 import common_utils
-from common_utils import clean_str, TEXT_IO
+from common_utils import clean_str
 
 PROGRESS_EVERY = 100         # 每檢查幾個印一次進度
-CHECKPOINT_SECONDS = 30      # 進度檔最多隔這麼久存一次（每次都是整檔重寫，太勤會拖慢大收藏庫）
-CHECKPOINT_VERSION = 1
+CHECKPOINT_EVERY = 100       # 每完成幾個存一次進度檔（每次都是整檔重寫；漏存的最壞後果只是多檢查幾個）
+CHECKPOINT_VERSION = 2
 SEVEN_ZIP_TIMEOUT = 3600     # 單一壓縮包的 7-Zip 檢查上限（秒）
 TEMP_SUFFIX = '_temp_processing.zip'   # resize 重新打包時的暫存檔，不是收藏
 WHOLE_ARCHIVE = '(整個壓縮檔)'          # 沒有逐成員明細時，log 裡代表整包的名稱
@@ -231,12 +231,16 @@ def _rel_key(src, f):
 
 
 def load_checkpoint(path=None):
-    """讀進度檔；不存在、壞掉、版本不對都回傳 None（不能讓它害檢查跑不起來）。"""
+    """讀進度檔；不存在、壞掉、版本不對都回傳 None（不能讓它害檢查跑不起來）。
+
+    pickle.load 對壞檔可能丟各種例外（UnpicklingError、EOFError、AttributeError…），所以一律攔下來。
+    這是自己寫的本機快取檔，與 file_hash_cache.bin 同一套做法。
+    """
     path = Path(path or ARCHIVE_CHECK_CHECKPOINT_FILE)
     try:
-        with open(path, 'r', **TEXT_IO) as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+        with open(path, 'rb') as fh:
+            data = pickle.load(fh)
+    except Exception:
         return None
     if (not isinstance(data, dict) or data.get('version') != CHECKPOINT_VERSION
             or not isinstance(data.get('entries'), dict)):
@@ -249,11 +253,11 @@ def save_checkpoint(data, path=None):
     path = Path(path or ARCHIVE_CHECK_CHECKPOINT_FILE)
     tmp = Path(str(path) + '.tmp')
     try:
-        with open(tmp, 'w', **TEXT_IO) as fh:
-            json.dump(data, fh, ensure_ascii=False)
+        with open(tmp, 'wb') as fh:
+            pickle.dump(data, fh, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, path)
         return True
-    except OSError:
+    except Exception:
         return False
 
 
@@ -266,18 +270,24 @@ def clear_checkpoint(path=None):
             pass
 
 
+# 進度檔裡每個檔案的記錄刻意做得很小（收藏庫動輒數萬個，整檔重寫的成本跟大小成正比）：
+#   完整 → (大小, 修改時間ns)
+#   有問題 → (大小, 修改時間ns, kind, [(內容物, 原因), ...], err, reason)
 def _entry_from_result(r, sig):
     """只有確定的結果（完整 / 有問題）才記；讀取錯誤、無法判斷、跳過的都該重試。"""
-    if r['status'] not in ('ok', 'bad'):
-        return None
-    return {'sig': sig, 'status': r['status'], 'kind': r['kind'],
-            'members': [list(m) for m in r['members']], 'err': r['err'], 'reason': r['reason']}
+    if r['status'] == 'ok':
+        return (sig[0], sig[1])
+    if r['status'] == 'bad':
+        return (sig[0], sig[1], r['kind'], [tuple(m) for m in r['members']], r['err'], r['reason'])
+    return None
 
 
 def _result_from_entry(entry, path):
-    return {'status': entry['status'], 'kind': entry.get('kind'),
-            'members': [tuple(m) for m in entry.get('members', [])],
-            'err': entry.get('err', ''), 'reason': entry.get('reason', ''), 'path': path}
+    if len(entry) == 2:
+        return {'status': 'ok', 'kind': None, 'members': [], 'err': '', 'reason': '', 'path': path}
+    _size, _mtime, kind, members, err, reason = entry
+    return {'status': 'bad', 'kind': kind, 'members': [tuple(m) for m in members],
+            'err': err, 'reason': reason, 'path': path}
 
 
 def split_by_checkpoint(files, src, deep, checkpoint):
@@ -294,7 +304,8 @@ def split_by_checkpoint(files, src, deep, checkpoint):
     for f in files:
         entry = entries.get(_rel_key(src, f))
         try:
-            same = entry is not None and entry.get('sig') == _file_sig(f)
+            same = (isinstance(entry, tuple) and len(entry) in (2, 6)
+                    and list(entry[:2]) == _file_sig(f))
         except OSError:
             same = False
         if same:
@@ -411,14 +422,14 @@ def summarize(results):
 
 
 class _Checkpointer:
-    """累積確定的結果，隔 CHECKPOINT_SECONDS 秒寫一次進度檔（每次都整檔重寫，所以不能太勤）。"""
+    """累積確定的結果，每完成 CHECKPOINT_EVERY 個寫一次進度檔。"""
 
     def __init__(self, src, deep, total, entries, started=None):
         self.src = Path(src)            # 算相對路徑一律用呼叫端給的這個，與 find_archives 走出來的路徑同一基準
         self.data = {'version': CHECKPOINT_VERSION, 'src': str(self.src.resolve()), 'deep': bool(deep),
                      'started': started or time.time(), 'updated': time.time(), 'complete': False,
                      'total': total, 'entries': entries}
-        self.last_save = time.time()
+        self.since_save = 0
 
     def add(self, r):
         try:
@@ -427,7 +438,8 @@ class _Checkpointer:
             return                      # 檢查完的瞬間檔案不見了：不記
         if entry is not None:
             self.data['entries'][_rel_key(self.src, r['path'])] = entry
-        if time.time() - self.last_save >= CHECKPOINT_SECONDS:
+        self.since_save += 1
+        if self.since_save >= CHECKPOINT_EVERY:
             self.save()
 
     def save(self, complete=None):
@@ -435,7 +447,7 @@ class _Checkpointer:
             self.data['complete'] = complete
         self.data['updated'] = time.time()
         save_checkpoint(self.data)
-        self.last_save = time.time()
+        self.since_save = 0
 
 
 def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_AUTO,

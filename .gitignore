@@ -222,13 +222,13 @@ __marimo__/
 # file_hash_cache.bin   -> Binary Hash 快取 (HASH_CACHE_FILE)
 # analysis_targets.json -> 排行榜快取 (TARGETS_CACHE)
 # lowgain_skip.json     -> 省太少而放棄的標記 (LOWGAIN_FLAG_FILE)
-# archive_check_checkpoint.json -> 完整性檢查的進度檔 (ARCHIVE_CHECK_CHECKPOINT_FILE)
+# archive_check_checkpoint.bin  -> 完整性檢查的進度檔 (ARCHIVE_CHECK_CHECKPOINT_FILE)
 analysis.bin
 file_hash_cache.bin
 analysis_targets.json
 lowgain_skip.json
-archive_check_checkpoint.json
-archive_check_checkpoint.json.tmp
+archive_check_checkpoint.bin
+archive_check_checkpoint.bin.tmp
 
 # 手動標籤對照表 (MANUAL_TAG_FILE) —— 人工輸入的資料，不是快取
 manual_tags.json
