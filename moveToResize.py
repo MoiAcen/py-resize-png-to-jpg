@@ -18,6 +18,7 @@ from config import (
     SHOW_TOP_N, RANK_PAGE_SIZE, RULE_TAG_SHOW_N, EXTRA_ANALYZE_DEFAULT,
     ESTIMATED_JPG_REDUCTION_RATE, JPEG_PROBLEM_RATIO, ARCHIVE_EXTENSIONS,
 )
+import archive_check
 from common_utils import (
     clean_str, format_mb_or_gb, extract_all_tags, load_processed_files,
     save_clean_file, load_targets_cache, load_hash_cache, save_hash_cache,
@@ -436,6 +437,40 @@ def run_resize_menu():
     return run_resize_script(('--recheck',) if choice == 'R' else ())
 
 
+def run_archive_check_menu(src_path):
+    """檢查來源收藏庫裡所有壓縮包的完整性，壞的搬到失敗區（FAILED_DIR）。"""
+    from config import FAILED_DIR
+    total = len(archive_check.find_archives(src_path, FAILED_DIR))
+
+    print("-" * 75)
+    print(f"🔎 檢查壓縮包完整性：[{clean_str(str(src_path))}] 底下共 {total} 個壓縮包")
+    print(f"   有問題的會搬到失敗區 [{FAILED_DIR}]，旁邊附同名 .txt 說明原因")
+    print("-" * 75)
+    print(" [Enter] 完整檢查（讀完每個檔案校驗 CRC，最準；收藏庫大會花很久）")
+    print(" [K] 快速檢查（只看壓縮包結構，抓得到截斷與檔頭損毀，抓不到內容壞掉）")
+    print(" [P] 只預覽（完整檢查，但不搬任何檔案）")
+    print(" [Q] 取消")
+    print("-" * 75)
+
+    choice = input("👉 請選擇: ").strip().upper()
+    if choice == 'Q':
+        print("💡 已取消喵！")
+        return None
+    if choice not in ('', 'K', 'P'):
+        print("❌ 輸入無效喵！")
+        return None
+    if total == 0:
+        print("💡 沒有壓縮包可檢查喵！")
+        return None
+
+    def confirm(n):
+        answer = input(f"❓ 要把這 {n} 個有問題的壓縮包搬到失敗區嗎？(Y/n): ").strip().lower()
+        return answer != 'n'
+
+    return archive_check.check_library(src_path, deep=(choice != 'K'), confirm=confirm,
+                                       dry_run=(choice == 'P'))
+
+
 def show_full_ranking(targets):
     """分頁翻閱完整排行榜（資料來自 analysis 寫進快取的前 SAVE_RANK_N 名）。"""
     if not targets:
@@ -657,6 +692,7 @@ def print_menu(targets):
     print(" [S] 無標籤檔案快速分類 (用分隔符切檔名，看過再決定採用哪些標籤)")
     print(" [T] 直接加入標籤 (自己取標籤名稱，再用檔名關鍵字指定要套用的檔案)")
     print(" [X] 直接執行 Resize (處理工作區現有的壓縮包；也能在這裡查看/重評「效率不足」標記)")
+    print(" [V] 檢查所有壓縮包完整性 (有問題的搬到失敗區)")
     print(" [C] 徹底清除所有舊快取檔 (包含黑名單與舊 Hash 快取)")
     print(" [Q] 離開")
     print("-" * 75)
@@ -754,6 +790,11 @@ def main():
 
         if user_choice == 'X':
             run_resize_menu()
+            print()
+            continue
+
+        if user_choice == 'V':
+            run_archive_check_menu(src_path)
             print()
             continue
 
