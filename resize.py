@@ -28,7 +28,8 @@ from config import (
     MIN_ARCHIVE_SAVING_RATIO, SKIP_ALREADY_DONE_ARCHIVES,
 )
 from common_utils import (
-    clean_str, format_mb_or_gb, SEVEN_ZIP_PATH, get_safe_destination, get_file_hash_key,
+    clean_str, format_mb_or_gb, SEVEN_ZIP_PATH, get_safe_destination, get_safe_failed_destination,
+    get_file_hash_key,
     zip_has_work, settings_signature, load_lowgain_flags, save_lowgain_flags, flag_key,
 )
 from jpeg_inspector import inspect_jpeg, classify_jpeg
@@ -204,9 +205,10 @@ def move_to_failed_dir(archive_path):
     try:
         failed_base = Path(FAILED_DIR)
         failed_base.mkdir(parents=True, exist_ok=True)
-        dst_path = get_safe_destination(failed_base / Path(archive_path).name)
+        dst_path = get_safe_failed_destination(failed_base, Path(archive_path).name)
         shutil.move(str(archive_path), str(dst_path))
-        print(f"   ├─ 📦 已搬至失敗區: {clean_str(str(dst_path))}")
+        renamed = '' if dst_path.name == Path(archive_path).name else f"（失敗區已有同名檔案，改名為 {clean_str(dst_path.name)}）"
+        print(f"   ├─ 📦 已搬至失敗區: {clean_str(str(dst_path))}{renamed}")
         return dst_path
     except Exception as e:
         print(f"   └─ ⚠️ 搬移到失敗區 [{FAILED_DIR}] 時出錯: {e}")

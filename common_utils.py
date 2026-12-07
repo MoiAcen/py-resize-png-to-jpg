@@ -661,6 +661,22 @@ def get_png_ratio_with_cache(file_path, hash_cache, min_single_kb=MIN_SINGLE_PNG
 
 
 # ================= 檔名防撞 =================
+def get_safe_failed_destination(base, name):
+    """失敗區的目標路徑：壓縮包本身與它的說明檔（<檔名>.txt）都不能撞名。
+
+    只防壓縮包撞名還不夠：失敗區裡若留著舊的 x.zip.txt（壓縮包已被人搬走或刪掉），
+    新搬進來的 x.zip 配上的說明檔就會把舊的蓋掉。兩個都沒被占用的名字才可用，
+    否則依 get_safe_destination 的同一種格式加 (1)(2) 序號。
+    """
+    base = Path(base)
+    first = base / name
+    cand, counter = first, 0
+    while cand.exists() or Path(str(cand) + '.txt').exists():
+        counter += 1
+        cand = base / f"{first.stem} ({counter}){first.suffix}"
+    return cand
+
+
 def get_safe_destination(target_path):
     """目標路徑已存在時，自動補上 (1)(2)... 序號避免覆蓋。"""
     if not target_path.exists():

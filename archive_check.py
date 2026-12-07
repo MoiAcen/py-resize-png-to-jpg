@@ -1,42 +1,45 @@
-"""壓縮包完整性檢查：掃整個來源收藏庫，把壞掉的包搬到失敗區（FAILED_DIR）待查
+"""壓縮包完整性檢查：掃整個來源收藏庫，壞掉的包照 resize.py 的做法搬到失敗區（FAILED_DIR）並留 log
 
 用法：
     搬移工具選單的 [V]，或直接執行：
-    python archive_check.py [--quick] [--yes] [--dry-run]
+    python archive_check.py [--quick] [--yes] [--dry-run] [--workers N]
 
-判斷標準與 resize.py 一致：resize 解壓時「7-Zip 與 Python 都打不開」才算失敗並搬去失敗區，
-所以這裡 zip 先用 Python 的 zipfile 檢查，判為異常時若有 7-Zip 會再用它複查一次——
-只有兩邊都判壞才算壞，避免把「Python 不支援但 7-Zip 能開」的包誤判成壞檔。
+判定與處置都和 resize.py 解壓失敗時一樣：
+    * 判定：7-Zip 與 Python（zip 逐成員）都讀不好才算失敗；缺 7-Zip 無法處理的格式不當成壞檔
+    * 狀態：整包打不開 = unopenable；整包可開但有內容物壞掉 = partial（附逐成員明細）
+    * 處置：搬到 FAILED_DIR（直接呼叫 resize.move_to_failed_dir）→ 搬完才用
+            resize.write_failed_report 產生同名 .txt log。搬之前會確認壓縮包與 log 的名字
+            在失敗區都沒被占用，同名就加 (1)(2) 序號，永不覆蓋
+    * 唯一差別：這裡只「讀」不「寫」——逐成員讀到底驗 CRC，不會把內容解壓到磁碟
 
 檢查結果分五種，只有 bad 會被搬走：
     ok          完整
-    bad         確定壞了：結構損毀、被截斷、CRC 不符、需要密碼
+    bad         確定壞了（partial / unopenable，見上）
     unreadable  讀檔時發生 I/O 錯誤（磁碟離線、權限、被占用）——可能只是暫時的，不搬
     unsure      Python 無法判斷（例如不支援的壓縮方式）又沒有 7-Zip 可複查——不搬
-    skipped     rar / 7z 但找不到 7-Zip，沒辦法檢查——不搬
+    skipped     rar / 7z 但找不到 7-Zip（與 resize 的 no_tool 一樣：保留原地）
 
 兩種模式：
-    完整（預設）  讀完每個檔案校驗 CRC，能抓到「檔頭正常、內容壞掉」；大收藏庫會花很久
+    完整（預設）  讀完每個成員校驗 CRC，能抓到「檔頭正常、內容壞掉」；大收藏庫會花很久
     快速（--quick）只檢查壓縮包結構，能抓到截斷與損毀的檔頭，抓不到內容壞掉
 """
 import argparse
-import os
-import shutil
+import re
 import subprocess
 import sys
-import time
 import zipfile
-import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from config import SOURCE_DIR, FAILED_DIR, ARCHIVE_EXTENSIONS, ARCHIVE_CHECK_WORKERS
 import common_utils
-from common_utils import clean_str, get_safe_destination, TEXT_IO
+from common_utils import clean_str
 
 PROGRESS_EVERY = 100         # 每檢查幾個印一次進度
 SEVEN_ZIP_TIMEOUT = 3600     # 單一壓縮包的 7-Zip 檢查上限（秒）
 TEMP_SUFFIX = '_temp_processing.zip'   # resize 重新打包時的暫存檔，不是收藏
+WHOLE_ARCHIVE = '(整個壓縮檔)'          # 沒有逐成員明細時，log 裡代表整包的名稱
+UNIDENTIFIED = '(無法逐一辨識)'
 
 _AUTO = object()             # 「用 common_utils 找到的 7-Zip」的預設值（測試可傳 None 模擬沒裝）
 
@@ -46,79 +49,157 @@ def _short(msg, limit=200):
     return msg if len(msg) <= limit else msg[:limit - 1] + '…'
 
 
-# ================= 單一壓縮包的檢查 =================
-def _check_zip_python(path, deep):
-    """用 zipfile 檢查，回傳 (status, reason)。"""
+class _ReadError(Exception):
+    """讀檔時發生 I/O 錯誤：可能只是暫時的，不能據此判定壓縮包壞了。"""
+
+
+class _Unusable(Exception):
+    """7-Zip 本身沒辦法給出判斷（逾時、叫不起來）。"""
+
+
+# ================= 檢查本體（回傳 (state, members, err_msg)）=================
+# state：ok / unopenable / partial / unsure / unreadable
+def _scan_zip(path, deep):
+    """Python 逐成員讀到底（驗 CRC，不寫磁碟）。失敗明細的格式與 resize 的逐成員解壓相同。"""
     try:
-        with zipfile.ZipFile(path, 'r') as zf:
-            zf.infolist()
+        zf = zipfile.ZipFile(path, 'r')
+    except OSError as e:
+        return 'unreadable', [], f"讀檔 I/O 錯誤: {_short(e)}"
+    except Exception as e:
+        return 'unopenable', [], f"zipfile 無法開啟壓縮檔: {type(e).__name__}: {_short(e)}"
+
+    failed, unsupported = [], 0
+    try:
+        with zf:
+            infos = zf.infolist()
             if deep:
-                first_bad = zf.testzip()
-                if first_bad:
-                    return 'bad', f"內容校驗失敗（CRC 不符）: {first_bad}"
-        return 'ok', ''
-    except zipfile.BadZipFile as e:
-        return 'bad', f"zip 結構損毀或被截斷: {_short(e)}"
-    except NotImplementedError as e:
-        return 'unsure', f"Python 不支援這種壓縮方式: {_short(e)}"
-    except RuntimeError as e:
-        text = str(e).lower()
-        if 'encrypted' in text or 'password' in text:
-            return 'bad', "需要密碼（加密的壓縮包，resize 也解不開）"
-        return 'bad', f"讀取時出錯: {_short(e)}"
-    except (EOFError, zlib.error, ValueError, OverflowError) as e:
-        return 'bad', f"壓縮資料毀損: {type(e).__name__}: {_short(e)}"
-    except OSError as e:
-        return 'unreadable', f"讀檔 I/O 錯誤: {_short(e)}"
+                for item in infos:
+                    if item.is_dir():
+                        continue
+                    try:
+                        with zf.open(item) as fh:
+                            while fh.read(1 << 20):
+                                pass
+                    except OSError as e:
+                        raise _ReadError(e)
+                    except NotImplementedError as e:
+                        unsupported += 1
+                        failed.append((item.filename, f"NotImplementedError: {_short(e)}"))
+                    except Exception as e:
+                        failed.append((item.filename, f"{type(e).__name__}: {_short(e)}"))
+    except _ReadError as e:
+        return 'unreadable', [], f"讀檔 I/O 錯誤: {_short(e)}"
+    except Exception as e:
+        return 'unopenable', [], f"zipfile 讀取成員清單失敗: {type(e).__name__}: {_short(e)}"
+
+    if not failed:
+        return 'ok', [], ''
+    if unsupported == len(failed):
+        return 'unsure', failed, "Python 不支援這種壓縮方式，無法判斷"
+    return 'partial', failed, ''
 
 
-def _check_with_7z(path, deep, exe):
-    """用 7-Zip 檢查（deep → t 校驗，否則 l 只讀結構），回傳 (status, reason)。
+_ERROR_LINE = re.compile(r'^ERROR: (.+?) : (.+)$')
 
-    7-Zip 結束代碼：0 成功、1 警告（非致命，包仍可用）、2 以上致命錯誤。
+
+def _run_7z(exe, mode, path):
+    """跑 7-Zip，回傳 CompletedProcess；逾時或叫不起來時丟 _Unusable。
+
     stdin 接 DEVNULL：遇到加密檔 7z 會等密碼輸入，不接上整支程式就卡住。
+    檔名放在 `--` 之後：- 開頭的檔名才不會被當成參數。
     """
-    cmd = [exe, 't' if deep else 'l', '-y', '--', str(path)]
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             stdin=subprocess.DEVNULL, text=True, errors='ignore',
-                             timeout=SEVEN_ZIP_TIMEOUT)
+        return subprocess.run([exe, mode, '-y', '--', str(path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                              errors='ignore', timeout=SEVEN_ZIP_TIMEOUT)
     except subprocess.TimeoutExpired:
-        return 'unsure', f"7-Zip 檢查超過 {SEVEN_ZIP_TIMEOUT} 秒，無法判斷"
+        raise _Unusable(f"7-Zip 檢查超過 {SEVEN_ZIP_TIMEOUT} 秒，無法判斷")
     except OSError as e:
-        return 'unsure', f"無法呼叫 7-Zip: {_short(e)}"
+        raise _Unusable(f"無法呼叫 7-Zip: {_short(e)}")
+
+
+def _scan_7z(path, deep, exe):
+    """用 7-Zip 檢查（deep → t 校驗內容；否則 l 只讀結構）。結束代碼 0 成功、1 非致命警告，2 以上致命。"""
+    try:
+        res = _run_7z(exe, 't' if deep else 'l', path)
+    except _Unusable as e:
+        return 'unsure', [], str(e)
     if res.returncode in (0, 1):
-        return 'ok', ''
-    detail = (res.stderr.strip() or res.stdout.strip()).splitlines()
-    tail = detail[-1] if detail else ''
-    low = (res.stderr + res.stdout).lower()
-    if 'password' in low:
-        return 'bad', "需要密碼（加密的壓縮包，resize 也解不開）"
-    return 'bad', f"7-Zip 判定損毀 (代碼 {res.returncode}): {_short(tail)}"
+        return 'ok', [], ''
+
+    text = res.stderr + '\n' + res.stdout
+    tail = [ln for ln in text.splitlines() if ln.strip()]
+    err = f"7-Zip 判定損毀 (代碼 {res.returncode}): {_short(tail[-1] if tail else '')}"
+    if not deep:
+        return 'unopenable', [], err
+    members = []
+    for ln in text.splitlines():
+        m = _ERROR_LINE.match(ln.strip())
+        if m:
+            members.append((m.group(2), m.group(1)))
+    if members:
+        return 'partial', members, err
+    # 沒有逐成員明細：能列出清單就是「部分壞掉」，列不出來就是「整包打不開」（與 resize 的判斷相同）
+    try:
+        listing = _run_7z(exe, 'l', path)
+    except _Unusable:
+        return 'partial', [(UNIDENTIFIED, err)], err
+    if listing.returncode in (0, 1):
+        return 'partial', [(UNIDENTIFIED, err)], err
+    return 'unopenable', [], err
 
 
-def check_archive(path, deep=True, seven_zip=_AUTO):
-    """檢查單一壓縮包，回傳 (status, reason)。status 見模組說明。"""
+def inspect_archive(path, deep=True, seven_zip=_AUTO):
+    """檢查單一壓縮包，回傳 dict：status / kind / members / reason / err。
+
+    status：ok / bad / unreadable / unsure / skipped（只有 bad 會被搬走）
+    kind  ：bad 時才有，'partial'（整包可開、部分內容壞）或 'unopenable'（整包打不開），與 resize 相同
+    members：[(內容物名稱, 失敗原因)]，寫進 log 用
+    err   ：log 的「原始錯誤詳情」
+    """
     exe = common_utils.SEVEN_ZIP_PATH if seven_zip is _AUTO else seven_zip
     ext = Path(path).suffix.lower()
 
     if ext == '.zip':
-        status, reason = _check_zip_python(path, deep)
-        if status in ('bad', 'unsure') and exe:
-            # resize 解壓時也是 7-Zip 優先：兩邊都判壞才算壞
-            status2, reason2 = _check_with_7z(path, deep, exe)
-            if status2 == 'ok':
-                return 'ok', ''
-            if status == 'bad' and status2 == 'bad':
-                return 'bad', f"{reason}；7-Zip 複查也失敗: {reason2}"
-            if status == 'bad':           # 7-Zip 本身出狀況（逾時等）：以 Python 的判斷為準
-                return 'bad', reason
-            return status2, reason2
-        return status, reason
+        state, members, err = _scan_zip(path, deep)
+        if state in ('unopenable', 'partial', 'unsure') and exe:
+            # resize 解壓時是 7-Zip 優先：它能開就算好的，兩邊都失敗才算壞
+            s7, m7, e7 = _scan_7z(path, deep, exe)
+            if s7 == 'ok':
+                state, members, err = 'ok', [], ''
+            elif state == 'unsure':
+                state, members, err = s7, m7, e7
+            elif s7 != 'unsure':
+                err = ' | '.join(x for x in (e7, err) if x)
+    else:
+        if not exe:
+            return _result('skipped', reason=f"沒有 7-Zip，無法檢查 {ext}")
+        state, members, err = _scan_7z(path, deep, exe)
 
-    if not exe:
-        return 'skipped', f"沒有 7-Zip，無法檢查 {ext}"
-    return _check_with_7z(path, deep, exe)
+    if state == 'ok':
+        return _result('ok')
+    if state in ('unopenable', 'partial'):
+        return _result('bad', kind=state, members=members, err=err,
+                       reason=_describe(state, members, err))
+    return _result(state, reason=err)
+
+
+def _describe(kind, members, err):
+    if kind == 'unopenable' or not members:
+        return _short(err) or '整個壓縮檔打不開或格式不受支援'
+    first_name, first_why = members[0]
+    more = f"等 {len(members)} 個內容物" if len(members) > 1 else ''
+    return f"{clean_str(first_name)}{more} 讀取失敗: {_short(first_why, 120)}"
+
+
+def _result(status, kind=None, members=None, err='', reason=''):
+    return {'status': status, 'kind': kind, 'members': members or [], 'err': err, 'reason': reason}
+
+
+def check_archive(path, deep=True, seven_zip=_AUTO):
+    """檢查單一壓縮包，回傳 (status, reason)。需要逐成員明細請用 inspect_archive。"""
+    r = inspect_archive(path, deep, seven_zip)
+    return r['status'], r['reason']
 
 
 # ================= 掃描與搬移 =================
@@ -148,78 +229,60 @@ def find_archives(src_path, failed_dir=None):
 
 
 def run_check(files, deep=True, workers=None, seven_zip=_AUTO, progress=print):
-    """檢查一批壓縮包，回傳 [{'path', 'status', 'reason'}, ...]（依輸入順序）。
+    """檢查一批壓縮包，回傳 [inspect_archive 的結果 + 'path', ...]（依輸入順序）。
 
-    Ctrl+C 會停止後續檢查，回傳已完成的部分並在第一筆之前標上 interrupted。
+    Ctrl+C 會停止後續檢查，回傳已完成的部分。
     """
     workers = max(1, workers or ARCHIVE_CHECK_WORKERS)
     results = {}
     total = len(files)
     done = 0
-    interrupted = False
     pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {}
     try:
-        futures = {pool.submit(check_archive, f, deep, seven_zip): f for f in files}
+        futures = {pool.submit(inspect_archive, f, deep, seven_zip): f for f in files}
         for fut in as_completed(futures):
             f = futures[fut]
             try:
-                status, reason = fut.result()
+                r = fut.result()
             except Exception as e:           # 檢查本身出意外：不能當成壞檔，也不能拖垮整批
-                status, reason = 'unsure', f"檢查時發生例外: {type(e).__name__}: {_short(e)}"
-            results[f] = {'path': f, 'status': status, 'reason': reason}
+                r = _result('unsure', reason=f"檢查時發生例外: {type(e).__name__}: {_short(e)}")
+            r['path'] = f
+            results[f] = r
             done += 1
-            if status == 'bad':
-                progress(f"   ❌ {clean_str(str(f))}\n      └─ {clean_str(reason)}")
+            if r['status'] == 'bad':
+                progress(f"   ❌ {clean_str(str(f))}\n      └─ {clean_str(r['reason'])}")
             if done % PROGRESS_EVERY == 0 and done != total:
                 progress(f"   … 已檢查 {done} / {total}")
     except KeyboardInterrupt:
-        interrupted = True
         for fut in futures:
             fut.cancel()
         progress(f"\n⏹️ 已中斷，這輪只檢查了 {done} / {total} 個")
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
-    ordered = [results[f] for f in files if f in results]
-    if ordered and interrupted:
-        ordered[0]['interrupted'] = True
-    return ordered
+    return [results[f] for f in files if f in results]
 
 
-def write_reason_file(dst_path, reason, source_path):
-    """在失敗區寫一份與壓縮包同名的 .txt，說明為什麼被搬來。"""
-    report = Path(str(dst_path) + '.txt')
-    try:
-        report.write_text("\n".join([
-            "壓縮包完整性檢查：判定有問題",
-            "=" * 60,
-            f"壓縮檔  : {clean_str(dst_path.name)}",
-            f"原路徑  : {clean_str(str(source_path))}",
-            f"檢查時間: {time.strftime('%Y-%m-%d %H:%M:%S')}",
-            f"原因    : {clean_str(reason)}",
-            "",
-        ]), **TEXT_IO)
-        return True
-    except Exception:
-        return False
+def move_bad_to_failed(bad):
+    """把判定壞掉的包搬到失敗區並留 log，回傳 (搬成功的 [(原路徑, 新路徑)], 失敗的 [(原路徑, 原因)])。
 
-
-def move_bad_to_failed(bad, failed_dir=None):
-    """把判定壞掉的包搬到失敗區（同名自動加序號、永不覆蓋），回傳 (搬成功清單, 失敗清單)。"""
-    base = Path(failed_dir if failed_dir is not None else FAILED_DIR)
+    直接用 resize.py 解壓失敗時的同一組函式：
+      1. move_to_failed_dir：先確認壓縮包與 log 的名字在失敗區都沒被占用（同名加 (1)(2) 序號），再搬
+      2. write_failed_report：搬完之後才用「搬進去之後的實際檔名」產生同名 .txt log
+    整包打不開（unopenable）時 resize 原本不寫 log；這裡一樣寫一份，把原因記在 log 裡，
+    不然失敗區裡的檔案看不出為什麼被搬來。
+    """
+    import resize                         # 延後載入：選單啟動不必為了這個多載一次 Pillow
     moved, errors = [], []
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-    except Exception as e:
-        return [], [(r['path'], f"無法建立失敗區 [{base}]: {e}") for r in bad]
     for r in bad:
         src = Path(r['path'])
-        try:
-            dst = get_safe_destination(base / src.name)
-            shutil.move(str(src), str(dst))
-            write_reason_file(dst, r['reason'], src)
-            moved.append((src, dst))
-        except Exception as e:
-            errors.append((src, f"{type(e).__name__}: {e}"))
+        dst = resize.move_to_failed_dir(src)
+        if not dst:
+            errors.append((src, '搬移到失敗區失敗（原檔保留在原地）'))
+            continue
+        members = r['members'] or [(WHOLE_ARCHIVE, r['err'] or r['reason'])]
+        resize.write_failed_report(dst, members, r['err'])
+        moved.append((src, Path(dst)))
     return moved, errors
 
 
@@ -232,26 +295,25 @@ def summarize(results):
 
 
 def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_AUTO,
-                  failed_dir=None, workers=None, out=print):
+                  workers=None, out=print):
     """檢查整個來源收藏庫，壞的搬到失敗區。回傳 dict 摘要（方便測試與呼叫端使用）。
 
     confirm：搬移前的確認函式 confirm(bad_count) -> bool；None 表示不問直接搬。
     dry_run：只檢查、列出，不搬任何東西。
     """
-    failed_dir = failed_dir if failed_dir is not None else FAILED_DIR
     src = Path(src_path)
     if not src.exists():
         out(f"❌ 錯誤：來源目錄 [{src_path}] 不存在喵！")
         return None
 
-    files = find_archives(src, failed_dir)
+    files = find_archives(src, FAILED_DIR)
     exe = common_utils.SEVEN_ZIP_PATH if seven_zip is _AUTO else seven_zip
-    mode = '完整（校驗每個檔案的 CRC）' if deep else '快速（只檢查壓縮包結構）'
+    mode = '完整（逐成員讀到底校驗 CRC）' if deep else '快速（只檢查壓縮包結構）'
     out(f"🔎 檢查 [{clean_str(str(src))}] 底下 {len(files)} 個壓縮包｜模式：{mode}")
     if not exe:
         non_zip = sum(1 for f in files if f.suffix.lower() != '.zip')
         if non_zip:
-            out(f"⚠️ 找不到 7-Zip：{non_zip} 個 rar / 7z 會被跳過；zip 仍會用 Python 檢查")
+            out(f"⚠️ 找不到 7-Zip：{non_zip} 個 rar / 7z 會被跳過（保留原地）；zip 仍會用 Python 檢查")
     if not files:
         out("💡 沒有壓縮包可檢查喵！")
         return {'total': 0, 'counts': summarize([]), 'moved': [], 'errors': [], 'results': []}
@@ -273,7 +335,7 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
             if len(rows) > 20:
                 out(f"   … 另有 {len(rows) - 20} 個")
     if counts['skipped']:
-        out(f"⏭️ {counts['skipped']} 個 rar / 7z 因為沒有 7-Zip 而沒有檢查")
+        out(f"⏭️ {counts['skipped']} 個 rar / 7z 因為沒有 7-Zip 而沒有檢查（保留原地）")
 
     summary = {'total': len(results), 'counts': counts, 'moved': [], 'errors': [],
                'results': results}
@@ -287,24 +349,19 @@ def check_library(src_path, deep=True, confirm=None, dry_run=False, seven_zip=_A
         out("💡 已取消，沒有搬動任何檔案喵！")
         return summary
 
-    moved, errors = move_bad_to_failed(bad, failed_dir)
+    out(f"\n📦 開始把 {len(bad)} 個有問題的壓縮包搬到失敗區 [{clean_str(str(FAILED_DIR))}]：")
+    moved, errors = move_bad_to_failed(bad)
     summary['moved'], summary['errors'] = moved, errors
-    out(f"📦 已把 {len(moved)} 個有問題的壓縮包搬到失敗區 [{clean_str(str(failed_dir))}]"
-        "（旁邊有同名 .txt 說明原因）")
-    for src_f, dst in moved[:20]:
-        renamed = '' if dst.name == src_f.name else f"（同名已存在，改名為 {clean_str(dst.name)}）"
-        out(f"   · {clean_str(src_f.name)}{renamed}")
-    if len(moved) > 20:
-        out(f"   … 另有 {len(moved) - 20} 個")
+    out(f"✅ 已搬 {len(moved)} 個到失敗區（每個旁邊有同名 .txt log 記錄原因）")
     for src_f, why in errors:
-        out(f"   ⚠️ 搬移失敗 {clean_str(str(src_f))}: {clean_str(why)}")
+        out(f"   ⚠️ {clean_str(str(src_f))}: {clean_str(why)}")
     if moved:
         out("💡 排行榜快取不會自動更新；下次跑分析或選 [E] 追加解析後就會反映喵！")
     return summary
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='檢查來源收藏庫裡所有壓縮包的完整性，壞的搬到失敗區')
+    parser = argparse.ArgumentParser(description='檢查來源收藏庫裡所有壓縮包的完整性，壞的搬到失敗區並留 log')
     parser.add_argument('--quick', action='store_true', help='快速模式：只檢查壓縮包結構，不校驗內容')
     parser.add_argument('--yes', action='store_true', help='發現問題時不再詢問，直接搬')
     parser.add_argument('--dry-run', action='store_true', help='只檢查與列出，不搬任何檔案')
