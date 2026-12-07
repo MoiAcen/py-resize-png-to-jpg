@@ -39,10 +39,11 @@ LOG_FILE        = BASE_DIR / "analysis.bin"            # 無 PNG 黑名單
 TARGETS_CACHE   = BASE_DIR / "analysis_targets.json"   # 排行榜快取
 HASH_CACHE_FILE = BASE_DIR / "file_hash_cache.bin"     # Binary Hash 快取
 LOWGAIN_FLAG_FILE = BASE_DIR / "lowgain_skip.json"     # 「省太少而放棄」的標記，避免每次重跑空轉
-# 「檢查壓縮包完整性」的進度檔（checkpoint）。檢查大收藏庫要很久，中途中斷（Ctrl+C、斷電、關視窗）
-# 後再啟動，會偵測到它並詢問是否從上次的進度繼續，已經檢查過且沒變動的壓縮包不必重讀。
+# 「檢查壓縮包完整性」的進度檔（checkpoint，Binary 格式，與 file_hash_cache.bin 同一套做法）。
+# 檢查大收藏庫要很久，中途中斷（Ctrl+C、斷電、關視窗）後再啟動，會偵測到它並詢問是否從上次的
+# 進度繼續，已經檢查過且沒變動的壓縮包不必重讀。每檢查 100 個存一次，中斷時也會存。
 # 以「檔案大小 + 修改時間」判斷沒變動；整輪檢查完並處理完（壞的已搬走）之後會自動刪除。
-ARCHIVE_CHECK_CHECKPOINT_FILE = BASE_DIR / "archive_check_checkpoint.json"
+ARCHIVE_CHECK_CHECKPOINT_FILE = BASE_DIR / "archive_check_checkpoint.bin"
 # 手動標籤對照表（檔名 → 額外標籤）。給檔名裡找不到標籤的包用：
 # 在搬移工具裡用關鍵字搜尋後，可以把那個關鍵字掛到搜到的檔案上。
 # 只記在這個檔案裡，不會更動任何檔名；清快取也不會刪它（這是人工輸入的資料）。

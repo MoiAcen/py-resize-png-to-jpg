@@ -5,6 +5,7 @@
 7-Zip 用假的 subprocess.run 取代（這樣不必真的裝 7-Zip，Windows / Linux 都能跑）。
 """
 import hashlib
+import pickle
 import subprocess
 import sys
 import zipfile
@@ -571,34 +572,69 @@ def main():
         kept = ac.load_checkpoint()
         c.check(kept is not None and list(kept['entries']) == ['fine.zip'],
                 f"讀取錯誤的包不寫進進度檔（下次要重試）: {list(kept['entries']) if kept else None}")
-        for junk in ('not json at all {{{', '{"version": 99, "entries": {}}', '[1,2,3]', ''):
-            config.ARCHIVE_CHECK_CHECKPOINT_FILE.write_text(junk, encoding='utf-8')
-            c.check(ac.load_checkpoint() is None, f'壞掉／版本不對的進度檔被忽略: {junk[:20]!r}')
+        for label, junk in (('亂碼', b'\x00\x01 not a pickle at all {{{'), ('空檔', b''),
+                            ('截斷的 pickle', pickle.dumps({'version': ac.CHECKPOINT_VERSION, 'entries': {}})[:-3]),
+                            ('版本不對', pickle.dumps({'version': 99, 'entries': {}})),
+                            ('舊版 JSON 進度檔', b'{"version": 1, "entries": {}}'),
+                            ('不是 dict', pickle.dumps([1, 2, 3])),
+                            ('entries 不是 dict', pickle.dumps({'version': ac.CHECKPOINT_VERSION, 'entries': [1]}))):
+            config.ARCHIVE_CHECK_CHECKPOINT_FILE.write_bytes(junk)
+            c.check(ac.load_checkpoint() is None, f'壞掉／版本不對的進度檔被忽略：{label}')
+        ac.inspect_archive = flaky_inspect                    # unreadable.zip 一直是讀取錯誤，所以進度檔會一直留著
         out, res = capture(ac.check_library, flaky, True, None, True, None, 1)
         c.check(res is not None and res['total'] == 2, '進度檔壞掉時照常整個重新檢查')
-        c.check(ac.save_checkpoint({'x': 1}, sb.root) is False, '寫不進去（路徑是資料夾）只回傳 False，不丟例外')
+        c.check(ac.load_checkpoint() is not None, '重新檢查之後進度檔又被正常寫好了')
+        entries = ac.load_checkpoint()['entries']
+        c.check(isinstance(entries['fine.zip'], tuple) and len(entries['fine.zip']) == 2,
+                '「完整」的記錄只有 (大小, 修改時間) 兩個數字，檔案才小')
+        (flaky / 'broken.zip').write_bytes(b'junk' * 30)
         ac.clear_checkpoint()
+        capture(ac.check_library, flaky, True, None, True, None, 1)
+        be = ac.load_checkpoint()['entries']['broken.zip']
+        c.check(len(be) == 6 and be[2] == 'unopenable' and 'BadZipFile' in be[4],
+                f'「有問題」的記錄帶 kind、逐成員明細、原因: {be[2:3]}')
+        r_back = ac._result_from_entry(be, flaky / 'broken.zip')
+        c.check(r_back['status'] == 'bad' and r_back['kind'] == be[2] and r_back['reason'] == be[5],
+                '記錄還原回來的結果與原本一致')
+        stale = ac.load_checkpoint()
+        stale['entries']['fine.zip'] = {'sig': [1, 2], 'status': 'ok'}      # 舊格式（dict）
+        ac.save_checkpoint(stale)
+        asked_stale = []
+        capture(ac.check_library, flaky, True, None, True, None, 1,
+                resume=lambda i: asked_stale.append(i) or True)
+        c.check(asked_stale and asked_stale[0]['reused'] == 1 and asked_stale[0]['todo'] == 2,
+                f'格式不認得的單筆記錄不沿用（只重檢那一個，加上讀取錯誤的那個），其餘照常沿用: {asked_stale[:1]}')
+        (flaky / 'broken.zip').unlink()
+        ac.clear_checkpoint()
+        c.check(ac.save_checkpoint({'x': 1}, sb.root) is False, '寫不進去（路徑是資料夾）只回傳 False，不丟例外')
         ac.inspect_archive = real_inspect
 
-        c.section('存檔頻率：每隔 CHECKPOINT_SECONDS 秒，不是每個都存')
+        c.section('存檔頻率：每完成 CHECKPOINT_EVERY 個存一次，不是每個都存')
+        ac.inspect_archive = real_inspect
         writes = []
         real_save = ac.save_checkpoint
         ac.save_checkpoint = lambda data, path=None: writes.append(len(data['entries'])) or real_save(data, path)
-        old_secs = ac.CHECKPOINT_SECONDS
+        old_every = ac.CHECKPOINT_EVERY
         try:
-            ac.CHECKPOINT_SECONDS = 9999
+            ac.CHECKPOINT_EVERY = 9999
             capture(ac.check_library, lib_c, True, None, True, None, 1)
             lazy = len(writes)
             writes.clear()
-            ac.CHECKPOINT_SECONDS = 0
+            ac.CHECKPOINT_EVERY = 3
             capture(ac.check_library, lib_c, True, None, True, None, 1, resume=lambda i: False)
-            eager = len(writes)
+            every3 = list(writes)
+            writes.clear()
+            ac.CHECKPOINT_EVERY = 1
+            capture(ac.check_library, lib_c, True, None, True, None, 1, resume=lambda i: False)
+            every1 = len(writes)
         finally:
-            ac.CHECKPOINT_SECONDS = old_secs
+            ac.CHECKPOINT_EVERY = old_every
             ac.save_checkpoint = real_save
-        c.check(lazy == 2, f'間隔很長時只在「結束前」與「整輪完成」各存一次（實際 {lazy} 次）')
-        c.check(eager > lazy, f'間隔 0 秒時每個結果都存（{eager} 次）')
-        c.check(old_secs == 30, 'CHECKPOINT_SECONDS 預設是 30 秒')
+        c.check(lazy == 2, f'間隔很大時只在「結束前」與「整輪完成」各存一次（實際 {lazy} 次）')
+        c.check(every3[:2] == [3, 6], f'每 3 個存一次：第一次存時有 3 筆、第二次 6 筆（實際 {every3}）')
+        n_lib = len(ac.find_archives(lib_c))
+        c.check(every1 == n_lib + 2, f'每 1 個存一次：{n_lib} 個結果各存一次，再加結束前與完成各一次（實際 {every1}）')
+        c.check(old_every == 100, 'CHECKPOINT_EVERY 預設是 100')
         ac.clear_checkpoint()
 
         c.section('詢問文字')
