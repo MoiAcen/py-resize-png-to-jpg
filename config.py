@@ -53,11 +53,11 @@ MOVE_SCRIPT_NAME   = "moveToResize.py"
 RESIZE_SCRIPT_NAME = "resize.py"
 
 # ================= 掃描 / 分析門檻 =================
-SHOW_TOP_N               = 20     # 主選單/報告直接列出的排行榜筆數
+SHOW_TOP_N               = 30     # 主選單/報告直接列出的排行榜筆數
 # 寫進排行榜快取的筆數。選單只列 SHOW_TOP_N 筆，但「顯示全排名」可以翻到這麼多名，
 # 所以這個值要比 SHOW_TOP_N 大才有東西可翻。
 SAVE_RANK_N              = 200
-RANK_PAGE_SIZE           = 20     # 「顯示全排名」每頁幾筆
+RANK_PAGE_SIZE           = 30     # 「顯示全排名」每頁幾筆
 # 「無標籤檔案快速分類」一次列出幾組。切出來的組別動輒上百，全印出來反而看不到重點，
 # 所以只列體積最大的前幾組；沒列到的下次再進來就會浮上來。
 RULE_TAG_SHOW_N          = 30
@@ -80,6 +80,11 @@ OVERWRITE_EXISTING_ZIP = False  # 遇到其他同名 ZIP：False = 自動加 (1)
 
 # 轉檔併發數：扣掉 4 個核心留給其他服務（至少保留 1 個 Worker）
 MAX_WORKERS = max(1, (os.cpu_count() or 8) - 4)
+
+# 「檢查壓縮包完整性」（moveToResize.py 的 [V]、archive_check.py）同時檢查幾個包。
+# 完整檢查要把每個檔案讀完校驗，瓶頸通常在磁碟：SSD 開多一點有幫助（CRC 與解壓在多核心上平行），
+# 機械硬碟或網路碟開太多反而會互相搶磁頭而變慢——覺得慢或磁碟嘰嘰響就調小。
+ARCHIVE_CHECK_WORKERS = 8
 
 # ================= JPG 體檢 / 瘦身門檻 =================
 JPEG_EXTENSIONS = ('.jpg', '.jpeg')
@@ -155,7 +160,8 @@ POSSIBLE_7Z_PATHS = [
 IGNORED_TAG_KEYS = {
     'ai generated', 'fanbox', 'patreon', 'pixiv', 'unifans',
     'Uncensored', 'Decensored', 'Extra', 'AI生成', '同人CG集',
-    'V',
+    'V','中国翻訳','genshin impact','Arknights','Chinese','EXTRAS','Request','High Quality',
+    'GAME CG','ゲームCG'
 }
 
 # 整串標籤符合這些樣式就當雜訊（大小寫無關，自動錨定頭尾）。
